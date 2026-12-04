@@ -50,7 +50,9 @@
           "microphonePermission": false,
           "recordAudioAndroid": false
         }
-      ]
+      ],
+      "expo-build-properties",
+      "expo-status-bar"
     ],
     "extra": {
       "eas": {
