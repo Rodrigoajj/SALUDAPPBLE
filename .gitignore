@@ -23,3 +23,5 @@ test_*.mjs
 # Environment Variables
 .env
 .env.*
+!.env.example
+

@@ -1,132 +1,306 @@
-
 /**
  * WikiService.js
- * Service responsible for fetching verified definitions from Wikipedia
- * corresponding to the user's specific ingredient request.
+ * Fetches verified Spanish Wikipedia summaries for ingredients with
+ * 8s AbortController timeouts, semantic filtering, rate limiting,
+ * and a bounded 30-day memory + AsyncStorage LRU cache (max 100 entries).
  */
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import AIService from './AIService';
+import RateLimitService from './RateLimitService';
+import { USER_AGENT } from '../models/Product';
+
+const WIKI_SUMMARY_BASE = 'https://es.wikipedia.org/api/rest_v1/page/summary/';
+const WIKI_OPENSEARCH_BASE = 'https://es.wikipedia.org/w/api.php';
+const REQUEST_TIMEOUT_MS = 8000;
+
+const CACHE_STORAGE_KEY = 'saludappble_wiki_cache_v1';
+const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const MAX_CACHE_ENTRIES = 100;
+
+// Deduplicated semantic reject terms (geography, people, media, irrelevant taxonomy)
+const RED_FLAGS = [
+  // Geography & administrative units
+  'comuna', 'localidad', 'municipio', 'distrito', 'provincia', 'departamento',
+  'pueblo', 'ciudad', 'capital', 'barrio', 'aldea', 'parroquia',
+  'río', 'lago', 'montaña', 'isla', 'archipiélago', 'cordillera', 'volcán',
+  // People, surnames, religion & entertainment
+  'futbolista', 'actriz', 'actor', 'cantante', 'músico', 'banda', 'álbum',
+  'canción', 'película', 'serie', 'videojuego', 'novela', 'escritor',
+  'político', 'pintor', 'director', 'personaje', 'cómic', 'manga', 'anime',
+  'club deportivo', 'equipo de fútbol', 'apellido', 'nombre propio', 'santo', 'santa',
+  // Irrelevant biological/astronomical false positives
+  'tribu', 'subtribu', 'orquídea', 'orquidáceas', 'polilla', 'escarabajo',
+  'mariposa', 'reptil', 'anfibio', 'pájaro', 'dinosaurio', 'araña',
+  'galaxia', 'asteroide', 'constelación',
+];
+
+// Positive signals indicating chemical, food, cosmetic, botanical, or pharmaceutical domain
+const GREEN_FLAGS = [
+  'compuesto', 'químico', 'química', 'sustancia', 'ingrediente', 'molécula',
+  'ácido', 'sal ', 'aditivo', 'edulcorante', 'conservante', 'colorante',
+  'antioxidante', 'emulsionante', 'tensoactivo', 'surfactante', 'polímero',
+  'vitamina', 'mineral', 'proteína', 'aminoácido', 'enzima', 'hormona',
+  'aceite', 'grasa', 'lípido', 'azúcar', 'carbohidrato', 'glúcido', 'fibra',
+  'extracto', 'planta', 'fruto', 'semilla', 'cereal', 'legumbre', 'alga', 'hongo',
+  'cosmético', 'cosmética', 'dermatol', 'aliment', 'nutri', 'farmac', 'fármaco',
+  'medicamento', 'analgésico', 'antiinflamatorio', 'alcohol', 'éster', 'glicol',
+  'sílice', 'arcilla', 'cera', 'manteca', 'resina', 'fragancia', 'aroma',
+];
+
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const RED_FLAG_REGEXES = RED_FLAGS.map(
+  (flag) => new RegExp(`(^|[^a-záéíóúñü])${escapeRegex(flag)}($|[^a-záéíóúñü])`, 'i')
+);
+
+function isSemanticallyValid(extract, description) {
+  const fullIntro = `${extract || ''} ${description || ''}`.trim().toLowerCase();
+  if (!fullIntro) return false;
+
+  const firstSentence = fullIntro.split(/(?<=[.!?])\s+/)[0].slice(0, 240);
+  const hasRedFlag = RED_FLAG_REGEXES.some((rx) => rx.test(firstSentence));
+  if (!hasRedFlag) return true;
+
+  // Allow override only if the defining sentence clearly describes a substance/ingredient
+  const hasStrongGreenFlag = GREEN_FLAGS.some((flag) => firstSentence.includes(flag));
+  return hasStrongGreenFlag;
+}
 
 class WikiService {
+  constructor() {
+    // In-memory LRU map: normalizedKey -> { data, cachedAt, lastAccessed }
+    this.memoryCache = new Map();
+    this.cacheHydrated = false;
+    this.hydrationPromise = null;
+  }
 
-    /**
-     * Main function to get external details
-     * 1. Uses "AI" (Heuristics/Simulated) to normalize the name to a Wiki-compatible term.
-     * 2. Fetches the summary from Wikipedia API.
-     */
-    async getIngredientDescription(rawName) {
-        if (!rawName) return null;
+  normalizeCacheKey(rawName) {
+    return String(rawName || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+  }
 
-        try {
-            // Step 1: "AI" Analysis of intent/entity
-            // We delegate this to AIService to simulate the NLP part
-            const wikiTerm = await AIService.predictWikiTerm(rawName);
-            console.log(`[WikiService] Term resolved: '${rawName}' -> '${wikiTerm}'`);
-
-            if (!wikiTerm) return null;
-
-            // Step 2: Fetch from Wikipedia (Direct Summary)
-            let finalTerm = wikiTerm;
-            let response = await fetch(`https://es.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(finalTerm)}`);
-            let data = response.ok ? await response.json() : null;
-
-            // Check if valid match (standard page, not disambiguation, and has content)
-            let isValid = data && data.type !== 'disambiguation' && (data.extract || data.description);
-
-            // Semantic Validation Helper
-            const isSemanticallyValid = (text) => {
-                const intro = (text || "").toLowerCase().substring(0, 150);
-                const RED_FLAGS = [
-                    'comuna', 'localidad', 'municipio', 'distrito', 'provincia', 'departamento', 'pueblo', 'ciudad', 'capital', // Geography
-                    'futbolista', 'actriz', 'actor', 'cantante', 'músico', 'banda', 'álbum', 'canción', // People/Art
-                    'película', 'serie', 'videojuego', 'novela',
-                    'película', 'serie', 'videojuego', 'novela',
-                    'río', 'lago', 'montaña', 'isla', 'archipiélago', 'apellido', 'santo', 'santa',
-                    // Biological False Positives (Taxonomy) - "Tribu" often catches random Latin names
-                    'tribu', 'subtribu', 'orquídea', 'orquidáceas', 'polilla', 'escarabajo', 'mariposa', 'reptil'
-                ];
-                // Green flags (optional for future)
-                return !RED_FLAGS.some(flag => intro.includes(` ${flag} `) || intro.startsWith(flag) || intro.includes(` ${flag},`));
-            };
-
-            // Validate First Result
-            if (isValid && !isSemanticallyValid(data.extract || data.description)) {
-                console.warn(`[WikiService] Semantic Reject (1): '${data.title}'`);
-                isValid = false;
-            }
-
-            // Step 3: Fallback - If invalid, use OpenSearch
-            if (!isValid) {
-                console.log(`[WikiService] Falling back to OpenSearch for '${rawName}'...`);
-                const searchResponse = await fetch(`https://es.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(rawName)}&limit=3&namespace=0&format=json&origin=*`);
-                const searchData = await searchResponse.json();
-
-                // OpenSearch returns: [search_term, [titles], [descriptions], [urls]]
-                if (searchData[1] && searchData[1].length > 0) {
-                    // Iterate through results to find the first valid one
-                    let foundValid = false;
-                    for (let i = 0; i < searchData[1].length; i++) {
-                        const searchTitle = searchData[1][i];
-                        console.log(`[WikiService] Checking OpenSearch result ${i}: '${searchTitle}'`);
-
-                        const subResponse = await fetch(`https://es.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(searchTitle)}`);
-                        if (subResponse.ok) {
-                            const subData = await subResponse.json();
-                            // Validate this candidate
-                            if (subData.type !== 'disambiguation' && isSemanticallyValid(subData.extract || subData.description)) {
-                                data = subData;
-                                isValid = true;
-                                finalTerm = searchTitle;
-                                console.log(`[WikiService] Semantic Match Found: '${searchTitle}'`);
-                                foundValid = true;
-                                break;
-                            } else {
-                                console.log(`[WikiService] Rejected candidate '${searchTitle}'`);
-                            }
-                        }
-                    }
-                    if (!foundValid) data = null;
-                } else {
-                    data = null;
-                }
-            }
-
-            if (!data || !isValid) return null;
-
-            // Validation: Ensure we have a meaningful description
-            let description = data.extract;
-            if (!description || description.length < 20) {
-                description = data.description; // Fallback to short description
-            }
-            // If still no description or it's a disambiguation page (often empty extract)
-            if (!description || description.length < 5 || data.type === 'disambiguation') {
-                console.warn(`[WikiService] Page '${data.title}' has insufficient content.`);
-                return null;
-            }
-
-            // Ensure image URL has protocol
-            let imageUrl = data.thumbnail?.source;
-            if (imageUrl && imageUrl.startsWith('//')) {
-                imageUrl = 'https:' + imageUrl;
-            }
-            // Filter out SVGs which React Native Image often struggles with
-            if (imageUrl && imageUrl.toLowerCase().endsWith('.svg')) {
-                imageUrl = null;
-            }
-
-            // Return standardized object
-            return {
-                description: description,
-                source: 'Wikipedia',
-                pageUrl: data.content_urls?.mobile?.page || data.content_urls?.desktop?.page,
-                image: imageUrl,
-                title: data.title
-            };
-
-        } catch (error) {
-            console.error('[WikiService] Error fetching data:', error);
-            return null;
-        }
+  async ensureCacheHydrated() {
+    if (this.cacheHydrated) return;
+    if (this.hydrationPromise) {
+      await this.hydrationPromise;
+      return;
     }
+
+    this.hydrationPromise = (async () => {
+      try {
+        const stored = await AsyncStorage.getItem(CACHE_STORAGE_KEY);
+        if (stored) {
+          const parsed = JSON.parse(stored);
+          if (parsed && typeof parsed === 'object') {
+            const now = Date.now();
+            Object.entries(parsed).forEach(([key, entry]) => {
+              if (
+                entry &&
+                entry.data &&
+                typeof entry.cachedAt === 'number' &&
+                now - entry.cachedAt < CACHE_TTL_MS
+              ) {
+                this.memoryCache.set(key, entry);
+              }
+            });
+          }
+        }
+      } catch (_err) {
+        // Ignore corrupted cache gracefully
+      } finally {
+        this.cacheHydrated = true;
+        this.hydrationPromise = null;
+      }
+    })();
+
+    await this.hydrationPromise;
+  }
+
+  async getFromCache(cacheKey) {
+    await this.ensureCacheHydrated();
+    const entry = this.memoryCache.get(cacheKey);
+    if (!entry) return null;
+
+    const now = Date.now();
+    if (now - entry.cachedAt >= CACHE_TTL_MS) {
+      this.memoryCache.delete(cacheKey);
+      this.persistCache();
+      return null;
+    }
+
+    // Refresh LRU order
+    entry.lastAccessed = now;
+    this.memoryCache.delete(cacheKey);
+    this.memoryCache.set(cacheKey, entry);
+    return entry.data;
+  }
+
+  saveToCache(cacheKey, data) {
+    if (!cacheKey || !data) return;
+
+    const now = Date.now();
+    if (this.memoryCache.has(cacheKey)) {
+      this.memoryCache.delete(cacheKey);
+    }
+
+    this.memoryCache.set(cacheKey, {
+      data,
+      cachedAt: now,
+      lastAccessed: now,
+    });
+
+    // Enforce max 100 entries (evict oldest accessed first)
+    while (this.memoryCache.size > MAX_CACHE_ENTRIES) {
+      const oldestKey = this.memoryCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.memoryCache.delete(oldestKey);
+    }
+
+    this.persistCache();
+  }
+
+  persistCache() {
+    const serialized = {};
+    for (const [key, value] of this.memoryCache.entries()) {
+      serialized[key] = value;
+    }
+    AsyncStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify(serialized)).catch(() => {
+      // Non-fatal: memory cache remains intact
+    });
+  }
+
+  async fetchWithTimeout(url) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: {
+          'Api-User-Agent': USER_AGENT,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      return response;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  async fetchSummary(term) {
+    const response = await this.fetchWithTimeout(
+      `${WIKI_SUMMARY_BASE}${encodeURIComponent(term)}`
+    );
+    if (!response.ok) return null;
+    return response.json();
+  }
+
+  /**
+   * Fetches a verified Wikipedia summary for an ingredient name.
+   * Uses local memory/AsyncStorage cache (30-day TTL, max 100 entries) before hitting the network.
+   */
+  async getIngredientDescription(rawName) {
+    const cacheKey = this.normalizeCacheKey(rawName);
+    if (!cacheKey) return null;
+
+    // 1. Fast path: check memory + AsyncStorage cache
+    const cached = await this.getFromCache(cacheKey);
+    if (cached) return cached;
+
+    try {
+      await RateLimitService.checkRateLimit('Wikipedia');
+    } catch (_rateLimitErr) {
+      return null;
+    }
+
+    try {
+      // 2. Resolve normalized Wikipedia handle via AIService heuristics
+      const wikiTerm = await AIService.predictWikiTerm(rawName);
+      if (!wikiTerm) return null;
+
+      // 3. Direct REST v1 summary lookup
+      let data = await this.fetchSummary(wikiTerm);
+      let isValid =
+        Boolean(data) &&
+        data.type !== 'disambiguation' &&
+        Boolean(data.extract || data.description) &&
+        isSemanticallyValid(data.extract, data.description);
+
+      // 4. OpenSearch fallback if direct hit failed or was semantically rejected
+      if (!isValid) {
+        const searchUrl = `${WIKI_OPENSEARCH_BASE}?action=opensearch&search=${encodeURIComponent(
+          rawName.trim()
+        )}&limit=3&namespace=0&format=json&origin=*`;
+
+        const searchResponse = await this.fetchWithTimeout(searchUrl);
+        if (searchResponse.ok) {
+          const searchData = await searchResponse.json();
+          const titles = Array.isArray(searchData?.[1]) ? searchData[1] : [];
+
+          data = null;
+          for (const searchTitle of titles) {
+            if (!searchTitle || searchTitle.toLowerCase() === wikiTerm.toLowerCase()) {
+              continue;
+            }
+            const candidate = await this.fetchSummary(searchTitle);
+            if (
+              candidate &&
+              candidate.type !== 'disambiguation' &&
+              (candidate.extract || candidate.description) &&
+              isSemanticallyValid(candidate.extract, candidate.description)
+            ) {
+              data = candidate;
+              isValid = true;
+              break;
+            }
+          }
+        } else {
+          data = null;
+        }
+      }
+
+      if (!data || !isValid) return null;
+
+      let description = data.extract;
+      if (!description || description.length < 20) {
+        description = data.description;
+      }
+      if (!description || description.length < 5 || data.type === 'disambiguation') {
+        return null;
+      }
+
+      let imageUrl = data.thumbnail?.source || null;
+      if (imageUrl) {
+        if (imageUrl.startsWith('//')) {
+          imageUrl = `https:${imageUrl}`;
+        } else if (imageUrl.startsWith('http://')) {
+          imageUrl = imageUrl.replace(/^http:\/\//i, 'https://');
+        }
+        // Filter out SVGs which React Native Image cannot render natively
+        if (imageUrl.toLowerCase().includes('.svg')) {
+          imageUrl = null;
+        }
+      }
+
+      const result = {
+        description,
+        source: 'Wikipedia',
+        pageUrl: data.content_urls?.mobile?.page || data.content_urls?.desktop?.page || null,
+        image: imageUrl,
+        title: data.title,
+      };
+
+      this.saveToCache(cacheKey, result);
+      return result;
+    } catch (_error) {
+      return null;
+    }
+  }
 }
 
 export default new WikiService();

@@ -1,68 +1,734 @@
 /**
- * AIService - Simulated AI for health recommendations
- * In a real-world scenario, this would call an LLM API (like Gemini)
+ * AIService - Production Health, Nutrition & Cosmetic Intelligence Engine for SaludAppble.
+ *
+ * Features:
+ * - Exception-aware, word-boundary ingredient evaluation (zero naive substring false positives)
+ * - Chilean MINSAL Ley 20.606 Warning Seals calculation (solids & liquids)
+ * - 8-dimension Health Profile personalized alerts & evaluation groups
+ * - Optional external backend proxy via EXPO_PUBLIC_AI_API_URL (12s timeout + strict schema check)
+ * - Deterministic local fallback engine (never requires client-side LLM keys)
+ * - Clean Wikipedia term resolution for Spanish articles
  */
 import VerifiedService from './VerifiedService';
 
+// =============================================================================
+// TEXT NORMALIZATION & ACCURATE MATCHING HELPERS
+// =============================================================================
+
+const normalizeText = (value) => {
+    if (!value || typeof value !== 'string') return '';
+    return value
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\be-(\d+[a-z]?)\b/g, 'e$1')
+        .replace(/\s+/g, ' ')
+        .trim();
+};
+
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const hasWordMatch = (normalizedText, phrase) => {
+    if (!normalizedText || !phrase) return false;
+    const regex = new RegExp(`(?:^|[^a-z0-9])${escapeRegex(phrase)}(?:$|[^a-z0-9])`, 'i');
+    return regex.test(normalizedText);
+};
+
+const matchesAnyWord = (normalizedText, phrases) =>
+    phrases.some((phrase) => hasWordMatch(normalizedText, phrase));
+
+// Concerning E-numbers matched strictly with word boundaries
+const CONCERNING_ENUMBER_REGEX =
+    /(?:^|[^a-z0-9])e[\s-]?(102|110|120|122|124|127|129|133|150d|171|211|249|250|251|252|320|321|621|950|951|955)(?:$|[^a-z0-9])/i;
+
+// Fatty alcohols are SAFE emollients — never drying denatured alcohol
+const FATTY_ALCOHOL_EXCEPTIONS = [
+    'cetyl alcohol',
+    'cetearyl alcohol',
+    'stearyl alcohol',
+    'behenyl alcohol',
+    'arachidyl alcohol',
+    'myristyl alcohol',
+    'lauryl alcohol',
+    'oleyl alcohol',
+    'batyl alcohol',
+    'cetostearyl alcohol',
+    'alcohol cetilico',
+    'alcohol cetoestearilico',
+    'alcohol estearilico',
+    'alcohol behenilico',
+    'alcohol miristilico',
+    'alcohol araquidilico',
+];
+
+// Benign cosmetic sodium salts — never flagged as toxic
+const BENIGN_COSMETIC_SODIUM_EXCEPTIONS = [
+    'sodium hyaluronate',
+    'hialuronato de sodio',
+    'sodium pca',
+    'pca sodico',
+    'sodium chloride',
+    'cloruro de sodio',
+    'sodium bicarbonate',
+    'bicarbonato de sodio',
+    'sodium citrate',
+    'citrato de sodio',
+    'sodium lactate',
+    'lactato de sodio',
+    'sodium ascorbyl phosphate',
+    'sodium cocoyl isethionate',
+    'sodium lauroyl lactylate',
+    'sodium gluconate',
+    'sodium phytate',
+    'sodium hydroxide',
+    'sodium stearoyl glutamate',
+    'sodium laurylglucosides hydroxypropylsulfonate',
+];
+
+// Plant-based milk/butter exceptions so dairy/vegan rules don't false-trigger
+const PLANT_DAIRY_EXCEPTIONS = [
+    'leche de coco',
+    'coconut milk',
+    'leche de almendra',
+    'leche de almendras',
+    'almond milk',
+    'leche de avena',
+    'oat milk',
+    'leche de soja',
+    'leche de soya',
+    'soy milk',
+    'leche de arroz',
+    'rice milk',
+    'manteca de cacao',
+    'cocoa butter',
+    'manteca de karite',
+    'shea butter',
+    'crema de mani',
+    'crema de cacahuete',
+    'peanut butter',
+    'almond butter',
+    'crema de almendras',
+    'sin lactosa',
+    'lactose free',
+    'deslactosada',
+    'deslactosado',
+    'cera de carnauba',
+    'cera de candelilla',
+];
+
+const STATUS_LABELS_ES = {
+    good: 'recomendado',
+    regular: 'de uso moderado',
+    bad: 'no recomendado',
+};
+
+const isFiniteNumber = (val) => typeof val === 'number' && Number.isFinite(val);
+
+const parseNumeric = (val) => {
+    if (isFiniteNumber(val)) return val;
+    if (typeof val === 'string' && val.trim() !== '') {
+        const parsed = Number(val.replace(',', '.'));
+        if (Number.isFinite(parsed)) return parsed;
+    }
+    return null;
+};
+
+/**
+ * Extracts normalized nutrition metrics per 100g / 100ml.
+ * Handles sodium in both grams (`sodium`) and milligrams (`sodiumMg`), plus `salt` fallback.
+ * Never conflates total `fats` with `saturatedFat`.
+ */
+const extractNutritionMetrics = (product) => {
+    const info = product?.details?.nutritionalInfo;
+    if (!info || typeof info !== 'object') {
+        return {
+            hasData: false,
+            calories: null,
+            sugar: null,
+            fats: null,
+            saturatedFat: null,
+            proteins: null,
+            carbs: null,
+            fiber: null,
+            sodiumMg: null,
+            salt: null,
+        };
+    }
+
+    const calories = parseNumeric(info.calories ?? info.energyKcal ?? info.energy_kcal);
+    const sugar = parseNumeric(info.sugar ?? info.sugars);
+    const fats = parseNumeric(info.fats ?? info.fat);
+    const saturatedFat = parseNumeric(info.saturatedFat ?? info.saturated_fat);
+    const proteins = parseNumeric(info.proteins ?? info.protein);
+    const carbs = parseNumeric(info.carbs ?? info.carbohydrates);
+    const fiber = parseNumeric(info.fiber ?? info.fibre);
+    const salt = parseNumeric(info.salt);
+
+    let sodiumMg = parseNumeric(info.sodiumMg ?? info.sodium_mg);
+    if (sodiumMg === null) {
+        const sodiumRaw = parseNumeric(info.sodium);
+        if (sodiumRaw !== null) {
+            // Canonical schema stores `sodium` in grams (e.g. 0.45 g = 450 mg).
+            // Guard against legacy objects that stored milligrams directly in `sodium`.
+            sodiumMg = sodiumRaw > 40 ? sodiumRaw : sodiumRaw * 1000;
+        } else if (salt !== null) {
+            sodiumMg = salt * 393.4;
+        }
+    }
+
+    const trackedValues = [calories, sugar, fats, saturatedFat, proteins, carbs, fiber, sodiumMg, salt];
+    const hasAnyNumber = trackedValues.some((v) => v !== null);
+    // Guard against placeholder all-zero nutrition objects on non-water products without ingredients
+    const allZero = hasAnyNumber && trackedValues.every((v) => v === null || v === 0);
+    const nameNorm = normalizeText(product?.name || '');
+    const isWaterLike =
+        hasWordMatch(nameNorm, 'agua') ||
+        hasWordMatch(nameNorm, 'water') ||
+        product?.subCategory === 'water';
+
+    const hasData = hasAnyNumber && (!allZero || isWaterLike);
+
+    return {
+        hasData,
+        calories,
+        sugar,
+        fats,
+        saturatedFat,
+        proteins,
+        carbs,
+        fiber,
+        sodiumMg,
+        salt,
+    };
+};
+
+// =============================================================================
+// EXCEPTION-AWARE INGREDIENT CLASSIFIERS
+// =============================================================================
+
+const isFattyAlcohol = (norm) => matchesAnyWord(norm, FATTY_ALCOHOL_EXCEPTIONS);
+
+const isBenignCosmeticSodium = (norm) => matchesAnyWord(norm, BENIGN_COSMETIC_SODIUM_EXCEPTIONS);
+
+const isDryingCosmeticAlcohol = (norm) => {
+    if (isFattyAlcohol(norm)) return false;
+    if (
+        matchesAnyWord(norm, [
+            'alcohol denat',
+            'denatured alcohol',
+            'sd alcohol',
+            'isopropyl alcohol',
+            'alcohol isopropilico',
+            'ethyl alcohol',
+            'alcohol etilico',
+            'ethanol',
+            'etanol',
+            'methanol',
+            'metanol',
+        ])
+    ) {
+        return true;
+    }
+    // Plain standalone "alcohol" (not benzyl alcohol, not fatty alcohol)
+    if (hasWordMatch(norm, 'benzyl alcohol') || hasWordMatch(norm, 'alcohol bencilico')) {
+        return false;
+    }
+    return norm === 'alcohol';
+};
+
+const isConcerningFoodIngredient = (rawIngredient) => {
+    const norm = normalizeText(rawIngredient);
+    if (!norm) return false;
+
+    if (CONCERNING_ENUMBER_REGEX.test(norm)) return true;
+
+    // Exclude benign natural gums (xanthan, guar, arabic/acacia)
+    if (
+        matchesAnyWord(norm, [
+            'goma xantana',
+            'xanthan gum',
+            'goma guar',
+            'guar gum',
+            'goma arabiga',
+            'gum arabic',
+            'acacia gum',
+            'goma tara',
+            'goma garrofin',
+        ])
+    ) {
+        return false;
+    }
+
+    const foodRiskPatterns = [
+        // Refined sugars & syrups
+        'azucar',
+        'azucares',
+        'sugar',
+        'sacarosa',
+        'sucrose',
+        'jarabe de maiz',
+        'high fructose corn syrup',
+        'corn syrup',
+        'jmaf',
+        'hfcs',
+        'jarabe de glucosa',
+        'glucose syrup',
+        'jarabe de fructosa',
+        'fructose syrup',
+        'fructosa',
+        'fructose',
+        'dextrosa',
+        'dextrose',
+        'maltodextrina',
+        'maltodextrin',
+        // Artificial sweeteners
+        'aspartamo',
+        'aspartame',
+        'sucralosa',
+        'sucralose',
+        'acesulfamo',
+        'acesulfame',
+        'sacarina',
+        'saccharin',
+        'ciclamato',
+        'cyclamate',
+        // Harmful fats & oils
+        'aceite de palma',
+        'palm oil',
+        'grasa de palma',
+        'manteca de palma',
+        'grasas trans',
+        'trans fat',
+        'parcialmente hidrogenado',
+        'partially hydrogenated',
+        'aceite hidrogenado',
+        // Artificial colors, preservatives & enhancers
+        'colorante artificial',
+        'colorantes artificiales',
+        'artificial color',
+        'artificial colors',
+        'tartrazina',
+        'tartrazine',
+        'rojo allura',
+        'allura red',
+        'rojo 40',
+        'red 40',
+        'amarillo 5',
+        'yellow 5',
+        'amarillo 6',
+        'yellow 6',
+        'azul brillante',
+        'blue 1',
+        'caramelo iv',
+        'caramel iv',
+        'dioxido de titanio',
+        'titanium dioxide',
+        'nitrito de sodio',
+        'sodium nitrite',
+        'nitrato de sodio',
+        'sodium nitrate',
+        'nitrito',
+        'nitrite',
+        'benzoato de sodio',
+        'sodium benzoate',
+        'glutamato monosodico',
+        'monosodium glutamate',
+        'msg',
+        'gms',
+        'bha',
+        'bht',
+        'tbhq',
+        'butilhidroxianisol',
+        'butilhidroxitolueno',
+        'acido fosforico',
+        'phosphoric acid',
+        'goma base',
+        'gum base',
+        'sulfitos',
+        'metabisulfito',
+    ];
+
+    // Special case: "azucar de coco" / "sin azucar" — don't flag "sin azucar" statements
+    if (hasWordMatch(norm, 'sin azucar') || hasWordMatch(norm, 'sugar free') || hasWordMatch(norm, 'no sugar')) {
+        return false;
+    }
+
+    return matchesAnyWord(norm, foodRiskPatterns);
+};
+
+const isConcerningCosmeticIngredient = (rawIngredient) => {
+    const norm = normalizeText(rawIngredient);
+    if (!norm) return false;
+
+    // Explicit benign exceptions ALWAYS win first
+    if (isFattyAlcohol(norm) || isBenignCosmeticSodium(norm)) return false;
+
+    // Magnesium sulfate (Epsom salt) is benign; only flag detergent sulfates
+    if (hasWordMatch(norm, 'magnesium sulfate') || hasWordMatch(norm, 'sulfato de magnesio')) {
+        return false;
+    }
+
+    if (isDryingCosmeticAlcohol(norm)) return true;
+
+    const beautyRiskPatterns = [
+        // Harsh detergent sulfates
+        'sodium lauryl sulfate',
+        'sodium laureth sulfate',
+        'ammonium lauryl sulfate',
+        'ammonium laureth sulfate',
+        'lauril sulfato de sodio',
+        'laureth sulfato de sodio',
+        'sls',
+        'sles',
+        // Parabens
+        'paraben',
+        'parabeno',
+        'parabenos',
+        'methylparaben',
+        'propylparaben',
+        'butylparaben',
+        'ethylparaben',
+        'isobutylparaben',
+        'metilparabeno',
+        'propilparabeno',
+        'butilparabeno',
+        // Formaldehyde & releasers
+        'formaldehyde',
+        'formaldehido',
+        'formol',
+        'dmdm hydantoin',
+        'imidazolidinyl urea',
+        'diazolidinyl urea',
+        'quaternium-15',
+        'bronopol',
+        // High-sensitization preservatives & endocrine disruptors
+        'methylisothiazolinone',
+        'methylchloroisothiazolinone',
+        'triclosan',
+        'triclocarban',
+        'phthalate',
+        'phthalates',
+        'ftalato',
+        'ftalatos',
+        'oxybenzone',
+        'oxibenzona',
+        'benzophenone-3',
+        'octinoxate',
+        'bht',
+        'bha',
+        'hydroquinone',
+        'hidroquinona',
+        // Occlusive petrochemicals / cyclic silicones / synthetic fragrance
+        'petrolatum',
+        'paraffinum liquidum',
+        'mineral oil',
+        'aceite mineral',
+        'cyclopentasiloxane',
+        'cyclomethicone',
+        'parfum',
+        'fragrance',
+        'fragancia',
+        'talc',
+        'talco',
+        'aluminum chlorohydrate',
+        'aluminum zirconium',
+        'clorhidrato de aluminio',
+    ];
+
+    if (matchesAnyWord(norm, beautyRiskPatterns)) return true;
+
+    // Catch PEG-n emulsifiers cleanly (e.g., "peg-100 stearate", "peg-40")
+    if (/(?:^|[^a-z0-9])peg-\d+/i.test(norm)) return true;
+
+    return false;
+};
+
+const isBeneficialFoodIngredient = (rawIngredient) => {
+    const norm = normalizeText(rawIngredient);
+    if (!norm) return false;
+    return matchesAnyWord(norm, [
+        'avena',
+        'oats',
+        'quinoa',
+        'quinua',
+        'chia',
+        'almendra',
+        'almendras',
+        'almonds',
+        'nuez',
+        'nueces',
+        'anacardos',
+        'cashews',
+        'aceite de oliva',
+        'olive oil',
+        'aceite de aguacate',
+        'avocado oil',
+        'proteina aislada',
+        'whey protein isolate',
+        'aislado de proteina',
+        'creatina monohidrato',
+        'creatine monohydrate',
+        'citrato de magnesio',
+        'magnesium citrate',
+        'bisglicinato de magnesio',
+        'fruta',
+        'fibra',
+        'inulina',
+        'inulin',
+        'stevia',
+        'esteviol',
+        'eritritol',
+        'erythritol',
+        'xilitol',
+        'xylitol',
+        'cacao',
+        'cocoa',
+        'claras de huevo',
+        'egg whites',
+        'datiles',
+        'dates',
+        'omega 3',
+        'omega-3',
+        'extracto de romero',
+        'rosemary extract',
+        'agua',
+        'water',
+    ]);
+};
+
+const isBeneficialCosmeticIngredient = (rawIngredient) => {
+    const norm = normalizeText(rawIngredient);
+    if (!norm) return false;
+    return matchesAnyWord(norm, [
+        'aloe vera',
+        'aloe barbadensis',
+        'acido hialuronico',
+        'hyaluronic acid',
+        'sodium hyaluronate',
+        'hialuronato de sodio',
+        'sodium pca',
+        'glicerina',
+        'glycerin',
+        'pantenol',
+        'panthenol',
+        'niacinamida',
+        'niacinamide',
+        'ceramida',
+        'ceramide',
+        'ceramides',
+        'phytosphingosine',
+        'oxido de zinc',
+        'zinc oxide',
+        'manteca de karite',
+        'shea butter',
+        'butyrospermum parkii',
+        'jojoba',
+        'simmondsia chinensis',
+        'squalane',
+        'escualano',
+        'tocoferol',
+        'tocopherol',
+        'alantoina',
+        'allantoin',
+        'bisabolol',
+        'centella asiatica',
+        'madecassoside',
+        'bakuchiol',
+        'urea',
+        'decyl glucoside',
+        'cocamidopropyl betaine',
+        'calendula',
+        'chamomilla',
+        'aceite de oliva',
+        'olive oil',
+        'hidroxido de magnesio',
+        'magnesium hydroxide',
+    ]);
+};
+
+// =============================================================================
+// PERSONALIZED HEALTH PROFILE ENGINE
+// =============================================================================
+
+const stripPlantDairyExceptions = (norm) => {
+    let cleaned = norm;
+    for (const phrase of PLANT_DAIRY_EXCEPTIONS) {
+        cleaned = cleaned.replace(new RegExp(`(?:^|[^a-z0-9])${escapeRegex(phrase)}(?:$|[^a-z0-9])`, 'gi'), ' ');
+    }
+    return cleaned.replace(/\s+/g, ' ').trim();
+};
+
+const findMatchingItems = (items, patterns, transform = (s) => s) => {
+    const matched = [];
+    for (const raw of items) {
+        const norm = transform(normalizeText(raw));
+        if (!norm) continue;
+        if (matchesAnyWord(norm, patterns)) {
+            matched.push(String(raw).trim());
+        }
+    }
+    return Array.from(new Set(matched));
+};
+
+// =============================================================================
+// MAIN AI SERVICE CLASS
+// =============================================================================
+
 class AIService {
     /**
-     * Evaluates a product based on its category and details
-     * @param {Object} product - The product object from the API
-     * @returns {Object} healthAssessment - Categorized evaluation
+     * Computes Chilean MINSAL Ley 20.606 warning seals for foods & beverages.
+     * Solids (per 100g): calories >= 275, sugars >= 10g, saturatedFat >= 4g, sodium >= 400mg
+     * Liquids (per 100ml): calories >= 70, sugars >= 5g, saturatedFat >= 3g, sodium >= 100mg
+     * @param {Object} product
+     * @param {string} [resolvedCategory]
+     * @returns {Array<{ key: string, label: string }>}
      */
-    async evaluateProduct(product) {
-        if (!product) return null;
-        // Check if we need to force a re-evaluation if ingredients were previously missing
-        const hasNoAnalysis = !product.healthAssessment || !product.healthAssessment.ingredientAnalysis;
-        const nowHasIngredients = product.details?.ingredients?.length > 0;
-
-        if (hasNoAnalysis && nowHasIngredients) {
-            console.log(`[AIService] Detectando ingredientes nuevos para ${product.name}, forzando re-evaluación.`);
+    computeChileanSeals(product, resolvedCategory = null) {
+        const category = resolvedCategory || product?.category || 'general';
+        if (category !== 'alimento' && category !== 'bebida') {
+            return [];
         }
 
-        let category = product.category || 'general';
-        const name = (product.name || '').toLowerCase();
+        const metrics = extractNutritionMetrics(product);
+        if (!metrics.hasData) return [];
 
-        // Refinamiento: Detectar suplementos incluso si la API los marcó como alimento
-        // Refinamiento de categoría
-        const supplementKeywords = ['creatina', 'creatine', 'proteina', 'protein', 'whey', 'suplemento', 'aminoacidos', 'bcaa', 'glutamina', 'magnesio', 'vitamin'];
-        const hygieneKeywords = ['shampoo', 'champu', 'jabon', 'soap', 'crema', 'locion', 'desodorante', 'pasta dental', 'enjuague', 'acondicionador', 'body wash'];
-        const cosmeticKeywords = ['maquillaje', 'labial', 'mascara', 'rimel', 'base', 'polvo facial', 'delineador'];
+        const ingredients = product?.details?.ingredients || [];
+        const subCategory = this.detectSubCategory(product?.name || '', category, ingredients);
+        const isLiquid =
+            category === 'bebida' ||
+            subCategory === 'soda' ||
+            subCategory === 'water' ||
+            subCategory === 'alcohol';
+
+        const thresholds = isLiquid
+            ? { calories: 70, sugar: 5, saturatedFat: 3, sodiumMg: 100 }
+            : { calories: 275, sugar: 10, saturatedFat: 4, sodiumMg: 400 };
+
+        const seals = [];
+
+        if (metrics.calories !== null && metrics.calories >= thresholds.calories) {
+            seals.push({ key: 'calories', label: 'ALTO EN CALORÍAS' });
+        }
+        if (metrics.sugar !== null && metrics.sugar >= thresholds.sugar) {
+            seals.push({ key: 'sugars', label: 'ALTO EN AZÚCARES' });
+        }
+        if (metrics.saturatedFat !== null && metrics.saturatedFat >= thresholds.saturatedFat) {
+            seals.push({ key: 'saturated_fat', label: 'ALTO EN GRASAS SATURADAS' });
+        }
+        if (metrics.sodiumMg !== null && metrics.sodiumMg >= thresholds.sodiumMg) {
+            seals.push({ key: 'sodium', label: 'ALTO EN SODIO' });
+        }
+
+        return seals;
+    }
+
+    /**
+     * Resolves canonical product category using metadata + accurate name keywords.
+     */
+    resolveCategory(product) {
+        let category = product?.category || 'general';
+        const nameNorm = normalizeText(product?.name || '');
+
+        const supplementKeywords = [
+            'creatina', 'creatine', 'proteina', 'protein', 'whey',
+            'suplemento', 'aminoacidos', 'bcaa', 'glutamina', 'magnesio',
+            'vitamina', 'vitamin', 'multivitaminico', 'pre-workout', 'pre entreno',
+        ];
+        const hygieneKeywords = [
+            'shampoo', 'champu', 'jabon', 'soap', 'locion', 'desodorante',
+            'deodorant', 'pasta dental', 'enjuague bucal', 'acondicionador',
+            'body wash', 'cleanser', 'limpiador facial', 'protector solar', 'anthelios',
+        ];
+        const cosmeticKeywords = [
+            'maquillaje', 'labial', 'rimel', 'base facial', 'polvo facial', 'delineador', 'serum facial',
+        ];
+        const beverageKeywords = [
+            'bebida', 'gaseosa', 'refresco', 'soda', 'cola', 'jugo', 'nectar',
+            'agua mineral', 'energética', 'energetica', 'cerveza', 'vino', 'te helado', 'isotonic',
+        ];
 
         if (category === 'alimento') {
-            if (supplementKeywords.some(k => name.includes(k))) {
-                console.log(`[AIService] Refinando categoría para ${product.name}: alimento -> suplemento`);
+            if (matchesAnyWord(nameNorm, supplementKeywords)) {
                 category = 'suplemento';
-            } else if (hygieneKeywords.some(k => name.includes(k))) {
-                console.log(`[AIService] Refinando categoría para ${product.name}: alimento -> higiene`);
+            } else if (matchesAnyWord(nameNorm, hygieneKeywords)) {
                 category = 'higiene';
+            } else if (matchesAnyWord(nameNorm, beverageKeywords)) {
+                category = 'bebida';
             }
+        } else if (category === 'general' || !category) {
+            if (matchesAnyWord(nameNorm, hygieneKeywords)) category = 'higiene';
+            else if (matchesAnyWord(nameNorm, cosmeticKeywords)) category = 'cosmetico';
+            else if (matchesAnyWord(nameNorm, supplementKeywords)) category = 'suplemento';
+            else if (matchesAnyWord(nameNorm, beverageKeywords)) category = 'bebida';
+            else category = 'alimento';
         }
 
-        if (category === 'general' || !category) {
-            if (hygieneKeywords.some(k => name.includes(k))) category = 'higiene';
-            else if (cosmeticKeywords.some(k => name.includes(k))) category = 'cosmetico';
-            else if (supplementKeywords.some(k => name.includes(k))) category = 'suplemento';
-            else category = 'alimento'; // Default fallback assumption
+        return category;
+    }
+
+    /**
+     * Evaluates a product based on its category, nutrition, ingredients, Chilean MINSAL seals,
+     * and optional user Health Profile.
+     * @param {Object} product
+     * @param {Object | null} [userProfile=null]
+     * @returns {Promise<Object | null>}
+     */
+    async evaluateProduct(product, userProfile = null) {
+        if (!product) return null;
+
+        const category = this.resolveCategory(product);
+        const ingredients = product.details?.ingredients || product.ingredients || [];
+        const seals = this.computeChileanSeals(product, category);
+        const verifiedData = VerifiedService.checkVerification(
+            product.brand,
+            product.name,
+            product.barcode || product.id
+        );
+
+        const evaluation = await this.performEvaluation(category, product, seals, verifiedData);
+        evaluation.seals = seals;
+        evaluation.ingredientAnalysis = this.analyzeIngredients(ingredients, category);
+
+        // Apply Health Profile personalization
+        const { personalAlerts, personalGroups } = this.evaluateUserProfile(
+            product,
+            category,
+            seals,
+            verifiedData,
+            userProfile
+        );
+        evaluation.personalAlerts = personalAlerts;
+
+        if (personalGroups.length > 0) {
+            // Avoid duplicating a default group (e.g., replace generic "Diabéticos" with personalized one)
+            const existingTypes = new Set(personalGroups.map((g) => g.type.toLowerCase()));
+            const filteredBaseGroups = (evaluation.groups || []).filter((g) => {
+                const lower = g.type.toLowerCase();
+                if (existingTypes.has(lower)) return false;
+                if (lower === 'diabéticos' && existingTypes.has('diabéticos / control glucémico')) return false;
+                return true;
+            });
+            evaluation.groups = [...filteredBaseGroups, ...personalGroups];
         }
 
-        const evaluation = await this.performEvaluation(category, product);
-
-        // Agregar análisis de ingredientes destacados
-        evaluation.ingredientAnalysis = this.analyzeIngredients(product.details?.ingredients || [], category);
+        // Ensure score bounds and status consistency
+        evaluation.score = Math.max(1, Math.min(5, Math.round(evaluation.score)));
+        evaluation.warnings = Array.from(new Set(evaluation.warnings || []));
+        evaluation.contraindications = Array.from(new Set(evaluation.contraindications || []));
 
         return evaluation;
     }
 
-    async performEvaluation(category, product) {
+    async performEvaluation(category, product, seals, verifiedData) {
         switch (category) {
             case 'alimento':
-                return this.evaluateFood(product);
+            case 'bebida':
+                return this.evaluateFood(product, category, seals, verifiedData);
             case 'suplemento':
-                return this.evaluateSupplement(product);
+                return this.evaluateSupplement(product, verifiedData);
             case 'higiene':
             case 'cosmetico':
-                return this.evaluateCosmetic(product);
+                return this.evaluateCosmetic(product, verifiedData);
             case 'medicamento':
                 return this.evaluateMedication(product);
             default:
@@ -71,93 +737,319 @@ class AIService {
     }
 
     analyzeIngredients(ingredients, category) {
-        const lowerIngredients = ingredients.map(i => i.toLowerCase().trim());
+        const list = Array.isArray(ingredients) ? ingredients : [];
+        const isFoodLike = category === 'alimento' || category === 'bebida' || category === 'suplemento';
         const good = [];
         const bad = [];
 
-        // Diccionarios extendidos con explicaciones
-        const database = {
-            alimento: {
-                good: [
-                    { key: 'avena', name: 'Avena Integral', reason: 'Excelente fuente de fibra y energía duradera.' },
-                    { key: 'quinoa', name: 'Quinoa', reason: 'Proteína completa y rica en minerales.' },
-                    { key: 'chia', name: 'Semillas de Chía', reason: 'Ricas en Omega-3 y antioxidantes.' },
-                    { key: 'almendras', name: 'Almendras', reason: 'Grasas saludables y vitamina E.' },
-                    { key: 'proteina aislada', name: 'Aislado de Proteína', reason: 'Alta pureza proteica para recuperación.' },
-                    { key: 'fruta', name: 'Fruta Natural', reason: 'Vitaminas y fibra natural.' }
-                ],
-                bad: [
-                    { key: 'azúcar', name: 'Azúcar Añadido', reason: 'Impacto negativo en glucosa y peso.' },
-                    { key: 'jarabe de maíz', name: 'JMAF', reason: 'Edulcorante altamente procesado.' },
-                    { key: 'aceite de palma', name: 'Aceite de Palma', reason: 'Grasas saturadas y proceso industrial.' },
-                    { key: 'grasas trans', name: 'Grasas Trans', reason: 'Altamente perjudiciales para el corazón.' },
-                    { key: 'glutamato', name: 'Glutamato', reason: 'Potenciador de sabor artificial.' }
-                ]
-            },
-            higiene: {
-                good: [
-                    { key: 'aloe vera', name: 'Aloe Vera', reason: 'Hidratante y calmante natural.' },
-                    { key: 'ácido hialurónico', name: 'Ácido Hialurónico', reason: 'Retenedor de humedad premium.' },
-                    { key: 'glicerina', name: 'Glicerina', reason: 'Humectante eficaz para la barrera cutánea.' },
-                    { key: 'pantenol', name: 'Pantenol (Vit B5)', reason: 'Repara y suaviza la piel.' }
-                ],
-                bad: [
-                    { key: 'paraben', name: 'Parabenos', reason: 'Conservantes bajo sospecha hormonal.' },
-                    { key: 'sulfate', name: 'Sulfatos (SLS)', reason: 'Detergentes agresivos que resecan.' },
-                    { key: 'silicone', name: 'Siliconas', reason: 'Efecto oclusivo que impide respirar a la piel.' },
-                    { key: 'alcohol', name: 'Alcohol Denat', reason: 'Puede irritar y secar pieles sensibles.' }
-                ]
-            },
-            suplemento: {
-                good: [
-                    { key: 'creatina monohidrato', name: 'Creatina Monohidrato', reason: 'Forma más estudiada y segura.' },
-                    { key: 'whey protein isolate', name: 'Whey Isolate', reason: 'Máxima absorción y pureza.' },
-                    { key: 'magnesio citrato', name: 'Citrato de Magnesio', reason: 'Alta biodisponibilidad.' }
-                ],
-                bad: [
-                    { key: 'aspartamo', name: 'Aspartamo', reason: 'Edulcorante artificial controversial.' },
-                    { key: 'maltodextrina', name: 'Maltodextrina', reason: 'Índice glucémico muy elevado.' },
-                    { key: 'dióxido de titanio', name: 'Dióxido de Titanio', reason: 'Aditivo blanqueador cuestionado.' }
-                ]
+        const foodGoodDict = [
+            { patterns: ['avena', 'oats'], key: 'avena', name: 'Avena Integral', reason: 'Excelente fuente de fibra soluble (betaglucanos) y energía sostenida.' },
+            { patterns: ['quinoa', 'quinua'], key: 'quinoa', name: 'Quinoa', reason: 'Proteína vegetal completa y rica en minerales.' },
+            { patterns: ['chia'], key: 'chia', name: 'Semillas de Chía', reason: 'Ricas en Omega-3 vegetal, fibra y antioxidantes.' },
+            { patterns: ['almendra', 'almendras', 'almonds'], key: 'almendras', name: 'Almendras', reason: 'Grasas saludables monoinsaturadas y vitamina E.' },
+            { patterns: ['aceite de oliva', 'olive oil'], key: 'aceite_oliva', name: 'Aceite de Oliva', reason: 'Grasa cardioprotectora rica en polifenoles.' },
+            { patterns: ['aceite de aguacate', 'avocado oil'], key: 'aceite_aguacate', name: 'Aceite de Aguacate', reason: 'Grasa saludable estable, sin aceites refinados.' },
+            { patterns: ['whey protein isolate', 'proteina aislada', 'aislado de proteina'], key: 'proteina_aislada', name: 'Aislado de Proteína', reason: 'Alta pureza proteica para recuperación muscular.' },
+            { patterns: ['creatina monohidrato', 'creatine monohydrate'], key: 'creatina', name: 'Creatina Monohidrato', reason: 'Forma más estudiada, segura y efectiva.' },
+            { patterns: ['citrato de magnesio', 'magnesium citrate', 'bisglicinato de magnesio'], key: 'magnesio', name: 'Magnesio Biodisponible', reason: 'Alta absorción y excelente tolerancia.' },
+            { patterns: ['cacao', 'cocoa'], key: 'cacao', name: 'Cacao Puro', reason: 'Fuente natural de polifenoles antioxidantes y magnesio.' },
+            { patterns: ['stevia', 'esteviol'], key: 'stevia', name: 'Stevia', reason: 'Endulzante natural sin calorías ni impacto glucémico.' },
+            { patterns: ['claras de huevo', 'egg whites'], key: 'clara_huevo', name: 'Claras de Huevo', reason: 'Proteína completa de alta biodisponibilidad.' },
+        ];
+
+        const foodBadDict = [
+            { patterns: ['jarabe de maiz', 'high fructose corn syrup', 'jmaf', 'hfcs', 'corn syrup'], key: 'jmaf', name: 'Jarabe de Maíz (JMAF)', reason: 'Edulcorante ultraprocesado asociado a sobrecarga metabólica.' },
+            { patterns: ['grasas trans', 'trans fat', 'parcialmente hidrogenado', 'partially hydrogenated'], key: 'grasas_trans', name: 'Grasas Trans', reason: 'Altamente perjudiciales para la salud cardiovascular.' },
+            { patterns: ['aceite de palma', 'palm oil', 'grasa de palma'], key: 'aceite_palma', name: 'Aceite de Palma', reason: 'Alto en grasas saturadas y procesamiento industrial.' },
+            { patterns: ['azucar', 'sugar', 'sacarosa', 'sucrose'], key: 'azucar', name: 'Azúcar Añadido', reason: 'Eleva la glucosa rápidamente y aporta calorías vacías.' },
+            { patterns: ['maltodextrina', 'maltodextrin'], key: 'maltodextrina', name: 'Maltodextrina', reason: 'Carbohidrato refinado con índice glucémico muy alto.' },
+            { patterns: ['aspartamo', 'aspartame', 'e951'], key: 'aspartamo', name: 'Aspartamo (E951)', reason: 'Edulcorante artificial bajo debate científico.' },
+            { patterns: ['acesulfamo', 'acesulfame', 'e950'], key: 'acesulfamo', name: 'Acesulfamo K (E950)', reason: 'Edulcorante sintético frecuente en ultraprocesados.' },
+            { patterns: ['glutamato monosodico', 'monosodium glutamate', 'msg', 'e621'], key: 'glutamato', name: 'Glutamato Monosódico', reason: 'Potenciador de sabor que aporta sodio y favorece sobreconsumo.' },
+            { patterns: ['nitrito de sodio', 'sodium nitrite', 'nitrito', 'e250', 'e249', 'e251', 'e252'], key: 'nitritos', name: 'Nitritos / Nitratos', reason: 'Conservantes cárnicos asociados a formación de nitrosaminas.' },
+            { patterns: ['benzoato de sodio', 'sodium benzoate', 'e211'], key: 'benzoato', name: 'Benzoato de Sodio (E211)', reason: 'Conservante sintético a moderar en bebidas ácidas.' },
+            { patterns: ['dioxido de titanio', 'titanium dioxide', 'e171'], key: 'dioxido_titanio', name: 'Dióxido de Titanio (E171)', reason: 'Aditivo blanqueador prohibido en alimentos en la UE.' },
+            { patterns: ['tartrazina', 'e102', 'rojo 40', 'red 40', 'e129', 'e110', 'e122', 'e124', 'e133', 'colorante artificial'], key: 'colorantes', name: 'Colorantes Artificiales', reason: 'Pigmentos sintéticos sin valor nutricional con potencial alergénico.' },
+            { patterns: ['bha', 'bht', 'tbhq', 'e320', 'e321'], key: 'bha_bht', name: 'Antioxidantes BHA/BHT', reason: 'Conservantes derivados del petróleo cuestionados.' },
+        ];
+
+        const beautyGoodDict = [
+            { patterns: ['aloe vera', 'aloe barbadensis'], key: 'aloe', name: 'Aloe Vera', reason: 'Hidratante y calmante botánico natural.' },
+            { patterns: ['acido hialuronico', 'hyaluronic acid', 'sodium hyaluronate', 'hialuronato de sodio'], key: 'hialuronico', name: 'Ácido Hialurónico', reason: 'Humectante biocompatible de alta retención de agua.' },
+            { patterns: ['glicerina', 'glycerin'], key: 'glicerina', name: 'Glicerina', reason: 'Humectante seguro que protege la barrera cutánea.' },
+            { patterns: ['pantenol', 'panthenol'], key: 'pantenol', name: 'Pantenol (Vit B5)', reason: 'Repara, calma y suaviza piel y cabello.' },
+            { patterns: ['niacinamida', 'niacinamide'], key: 'niacinamida', name: 'Niacinamida (Vit B3)', reason: 'Fortalece la barrera, calma rojeces y regula sebo.' },
+            { patterns: ['ceramida', 'ceramide', 'ceramides'], key: 'ceramidas', name: 'Ceramidas', reason: 'Lípidos esenciales que restauran la barrera dérmica.' },
+            { patterns: ['manteca de karite', 'shea butter', 'butyrospermum parkii'], key: 'karite', name: 'Manteca de Karité', reason: 'Emoliente natural altamente nutritivo.' },
+            { patterns: ['tocoferol', 'tocopherol'], key: 'tocoferol', name: 'Tocoferol (Vit E)', reason: 'Antioxidante natural que protege la piel y la fórmula.' },
+            { patterns: ['oxido de zinc', 'zinc oxide'], key: 'oxido_zinc', name: 'Óxido de Zinc', reason: 'Filtro UV mineral seguro y calmante.' },
+            { patterns: ['cetyl alcohol', 'cetearyl alcohol', 'stearyl alcohol', 'alcohol cetilico', 'alcohol cetoestearilico'], key: 'alcoholes_grasos', name: 'Alcoholes Grasos', reason: 'Emolientes seguros que suavizan y estabilizan la crema sin resecar.' },
+        ];
+
+        const beautyBadDict = [
+            { patterns: ['paraben', 'parabeno', 'methylparaben', 'propylparaben', 'butylparaben'], key: 'parabenos', name: 'Parabenos', reason: 'Conservantes sintéticos con sospecha de disrupción hormonal.' },
+            { patterns: ['sodium lauryl sulfate', 'sodium laureth sulfate', 'ammonium lauryl sulfate', 'lauril sulfato de sodio', 'sls', 'sles'], key: 'sulfatos', name: 'Sulfatos (SLS/SLES)', reason: 'Detergentes agresivos que pueden resecar o irritar.' },
+            { patterns: ['formaldehyde', 'formaldehido', 'dmdm hydantoin', 'imidazolidinyl urea', 'diazolidinyl urea'], key: 'formaldehido', name: 'Liberadores de Formaldehído', reason: 'Conservantes sensibilizantes de alto riesgo irritativo.' },
+            { patterns: ['methylisothiazolinone', 'methylchloroisothiazolinone'], key: 'mit', name: 'Metilisotiazolinona (MIT)', reason: 'Alto potencial de dermatitis alérgica de contacto.' },
+            { patterns: ['parfum', 'fragrance', 'fragancia'], key: 'fragancia', name: 'Fragancia / Parfum', reason: 'Causa frecuente de alergias en pieles sensibles.' },
+            { patterns: ['triclosan'], key: 'triclosan', name: 'Triclosán', reason: 'Antimicrobiano restringido por preocupación endocrina.' },
+            { patterns: ['phthalate', 'ftalato'], key: 'ftalatos', name: 'Ftalatos', reason: 'Asociados a disrupción endocrina.' },
+            { patterns: ['oxybenzone', 'oxibenzona', 'benzophenone-3'], key: 'oxibenzona', name: 'Oxibenzona', reason: 'Filtro UV controversial por absorción e impacto ambiental.' },
+            { patterns: ['petrolatum', 'paraffinum liquidum', 'mineral oil'], key: 'petrolato', name: 'Petrolato / Aceite Mineral', reason: 'Oclusivo petroquímico sin aporte de nutrientes activos.' },
+            { patterns: ['aluminum chlorohydrate', 'aluminum zirconium', 'clorhidrato de aluminio'], key: 'aluminio', name: 'Sales de Aluminio', reason: 'Pueden irritar axilas sensibles y obstruir glándulas sudoríparas.' },
+        ];
+
+        const goodDict = isFoodLike ? foodGoodDict : beautyGoodDict;
+        const badDict = isFoodLike ? foodBadDict : beautyBadDict;
+
+        for (const rawIng of list) {
+            const norm = normalizeText(rawIng);
+            if (!norm) continue;
+
+            for (const entry of goodDict) {
+                if (matchesAnyWord(norm, entry.patterns)) {
+                    good.push({ key: entry.key, name: entry.name, reason: entry.reason });
+                }
             }
+
+            if (!isFoodLike) {
+                if (isDryingCosmeticAlcohol(norm)) {
+                    bad.push({
+                        key: 'alcohol_denat',
+                        name: 'Alcohol Denat / Etanol',
+                        reason: 'Puede deshidratar e irritar la barrera cutánea en pieles sensibles.',
+                    });
+                    continue;
+                }
+                if (isFattyAlcohol(norm) || isBenignCosmeticSodium(norm)) {
+                    continue;
+                }
+            }
+
+            for (const entry of badDict) {
+                if (entry.key === 'azucar' && (hasWordMatch(norm, 'sin azucar') || hasWordMatch(norm, 'sugar free'))) {
+                    continue;
+                }
+                if (matchesAnyWord(norm, entry.patterns)) {
+                    bad.push({ key: entry.key, name: entry.name, reason: entry.reason });
+                }
+            }
+        }
+
+        const dedupeByKey = (arr) => {
+            const seen = new Set();
+            return arr.filter((item) => {
+                if (seen.has(item.key)) return false;
+                seen.add(item.key);
+                return true;
+            });
         };
 
-        const catDb = database[category] || database.alimento;
-
-        lowerIngredients.forEach(ing => {
-            const foundGood = catDb.good.find(g => ing.includes(g.key));
-            const foundBad = catDb.bad.find(b => ing.includes(b.key));
-
-            if (foundGood) good.push(foundGood);
-            if (foundBad) bad.push(foundBad);
-        });
-
-        // Retornar tops únicos
         return {
-            best: Array.from(new Set(good.map(g => g.key))).map(key => good.find(g => g.key === key)),
-            poor: Array.from(new Set(bad.map(b => b.key))).map(key => bad.find(b => b.key === key))
+            best: dedupeByKey(good),
+            poor: dedupeByKey(bad),
         };
     }
 
-    evaluateSupplement(product) {
-        const name = product.name?.toLowerCase() || '';
-        const ingredients = product.details?.ingredients?.map(i => i.toLowerCase()) || [];
+    evaluateFood(product, category = 'alimento', seals = [], verifiedData = null) {
+        const metrics = extractNutritionMetrics(product);
+        const ingredients = product.details?.ingredients || [];
+        const additives = product.additives || [];
+        const subCategory = this.detectSubCategory(product.name || '', category, ingredients);
+        const isLiquid = category === 'bebida' || ['soda', 'water', 'alcohol'].includes(subCategory);
 
-        let status = 'good';
-        let rating = 4;
+        const flaggedIngredients = this.findCriticalIngredients(product, category);
+        const reasons = [];
+        const warnings = seals.map((s) => s.label);
+        const contraindications = [];
+
+        let rating;
+
+        if (!metrics.hasData) {
+            // Do NOT blindly award 5/5 when nutrition data is missing!
+            if (subCategory === 'water') {
+                rating = 5;
+            } else if (verifiedData) {
+                rating = 4;
+            } else {
+                rating = 3;
+            }
+
+            if (flaggedIngredients.length >= 3 || product.novaGroup === 4) {
+                rating = Math.min(rating, 2);
+                reasons.push('múltiples aditivos o grado de ultraprocesamiento elevado');
+            } else if (flaggedIngredients.length > 0) {
+                rating = Math.min(rating, 3);
+                reasons.push('presencia de ingredientes procesados o aditivos');
+            } else if (product.nutriScore === 'a' || product.nutriScore === 'b') {
+                rating = Math.max(rating, 4);
+            } else if (product.nutriScore === 'e') {
+                rating = Math.min(rating, 2);
+                reasons.push('Nutri-Score E');
+            }
+        } else {
+            rating = 5;
+
+            const sugarHigh = isLiquid ? 5 : 10;
+            const sugarVeryHigh = isLiquid ? 10 : 20;
+            const satFatHigh = isLiquid ? 3 : 4;
+            const satFatVeryHigh = isLiquid ? 6 : 8;
+            const sodiumHigh = isLiquid ? 100 : 400;
+            const sodiumVeryHigh = isLiquid ? 250 : 800;
+
+            if (metrics.sugar !== null) {
+                if (metrics.sugar >= sugarVeryHigh) {
+                    reasons.push('muy alto contenido de azúcares');
+                    rating -= 2;
+                } else if (metrics.sugar >= sugarHigh) {
+                    reasons.push('alto contenido de azúcares');
+                    rating -= 1;
+                }
+            }
+
+            if (metrics.saturatedFat !== null) {
+                if (metrics.saturatedFat >= satFatVeryHigh) {
+                    reasons.push('muy alto contenido de grasas saturadas');
+                    rating -= 1.5;
+                } else if (metrics.saturatedFat >= satFatHigh) {
+                    reasons.push('alto contenido de grasas saturadas');
+                    rating -= 1;
+                }
+            }
+
+            if (metrics.sodiumMg !== null) {
+                if (metrics.sodiumMg >= sodiumVeryHigh) {
+                    reasons.push('sodio muy elevado');
+                    rating -= 1.5;
+                } else if (metrics.sodiumMg >= sodiumHigh) {
+                    reasons.push('alto contenido de sodio');
+                    rating -= 1;
+                }
+            }
+
+            if (flaggedIngredients.length >= 3 || product.novaGroup === 4) {
+                reasons.push('ingredientes ultraprocesados o aditivos de atención');
+                rating -= 1;
+            }
+
+            // Positive nutritional offsets (fiber, protein, clean formula)
+            if (metrics.fiber !== null && metrics.fiber >= 5 && rating < 5) {
+                rating += 0.5;
+            }
+            if (metrics.proteins !== null && metrics.proteins >= 12 && rating < 5) {
+                rating += 0.5;
+            }
+            if (subCategory === 'alcohol') {
+                rating = Math.min(rating, 2);
+                reasons.push('contenido alcohólico');
+                warnings.push('Bebida alcohólica: consumo exclusivo mayores de 18 años');
+            }
+        }
+
+        // Check concerning E-numbers in explicit additives tag list too
+        if (additives.some((a) => CONCERNING_ENUMBER_REGEX.test(normalizeText(a)))) {
+            if (!warnings.includes('Contiene aditivos alimentarios de atención')) {
+                warnings.push('Contiene aditivos alimentarios de atención');
+            }
+        }
+
+        rating = Math.max(1, Math.min(5, Math.round(rating)));
+        const status = rating >= 4 ? 'good' : rating === 3 ? 'regular' : 'bad';
+        const statusEs = STATUS_LABELS_ES[status];
+
+        let nutritionExplanation;
+        if (!metrics.hasData) {
+            nutritionExplanation =
+                reasons.length > 0
+                    ? `No se encontró tabla nutricional completa; este producto es ${statusEs} por ${reasons.join(' y ')}.`
+                    : 'No se encontró tabla nutricional completa en la fuente. Evaluación preliminar basada en los ingredientes declarados.';
+        } else if (reasons.length > 0) {
+            nutritionExplanation = `Este producto es ${statusEs} debido a ${reasons.join(' y ')}.`;
+        } else {
+            nutritionExplanation = 'Este producto presenta un perfil nutricional equilibrado y sin excesos críticos.';
+        }
+
+        const groups = [
+            {
+                type: 'Nutrición',
+                rating,
+                explanation: nutritionExplanation,
+                recommendations:
+                    !metrics.hasData
+                        ? 'Revisa la tabla nutricional impresa en el envase antes de consumir regularmente.'
+                        : status === 'bad'
+                            ? 'Reservar para consumo ocasional y priorizar opciones con menos sellos o aditivos.'
+                            : status === 'regular'
+                                ? 'Apto para consumo moderado vigilando el tamaño de la porción.'
+                                : 'Buena alternativa para incluir dentro de una alimentación balanceada.',
+            },
+        ];
+
+        // Include baseline glycemic summary only when nutrition data or sugar info is available
+        if (metrics.hasData && metrics.sugar !== null) {
+            const sugarHighThreshold = isLiquid ? 5 : 10;
+            const diabeticRating = metrics.sugar >= sugarHighThreshold * 1.5 ? 1 : metrics.sugar >= sugarHighThreshold ? 2 : metrics.sugar >= 5 ? 3 : 5;
+            groups.push({
+                type: 'Diabéticos',
+                rating: diabeticRating,
+                explanation:
+                    metrics.sugar >= sugarHighThreshold
+                        ? `Aporta ${metrics.sugar.toFixed(1)} g de azúcares por 100 ${isLiquid ? 'ml' : 'g'}, lo que puede elevar la glucemia rápidamente.`
+                        : `Aporte controlado de azúcares (${metrics.sugar.toFixed(1)} g por 100 ${isLiquid ? 'ml' : 'g'}).`,
+                recommendations:
+                    metrics.sugar >= sugarHighThreshold
+                        ? 'Evitar o limitar estrictamente la porción; consultar con nutricionista o diabetólogo.'
+                        : 'Compatible en porciones adecuadas según tu plan glucémico.',
+            });
+        }
+
+        return {
+            status,
+            score: rating,
+            groups,
+            warnings,
+            contraindications,
+        };
+    }
+
+    evaluateSupplement(product, verifiedData = null) {
+        const nameNorm = normalizeText(product.name || '');
+        const flagged = this.findCriticalIngredients(product, 'suplemento');
+        const hasIngredients = (product.details?.ingredients || []).length > 0;
+
+        let rating = verifiedData ? 5 : hasIngredients ? 4 : 3;
         const reasons = [];
         const recommendations = [];
+        const warnings = ['Los suplementos complementan y no reemplazan una alimentación equilibrada.'];
+        const contraindications = ['Consultar con un profesional de la salud en menores de 18 años, embarazo o patologías crónicas.'];
 
-        if (name.includes('creatina')) {
-            reasons.push('La creatina es un suplemento seguro y bien estudiado para el rendimiento físico.');
-            recommendations.push('Asegurarse de mantener una buena hidratación durante su uso.');
-        } else if (name.includes('proteina') || name.includes('whey')) {
-            reasons.push('Suplemento proteico para complementar la ingesta diaria.');
-            recommendations.push('No debe sustituir comidas completas.');
+        if (hasWordMatch(nameNorm, 'creatina') || hasWordMatch(nameNorm, 'creatine')) {
+            reasons.push('La creatina monohidratada cuenta con sólido respaldo científico en seguridad y rendimiento físico.');
+            recommendations.push('Mantener una hidratación adecuada (3-5 g diarios habitualmente).');
+        } else if (hasWordMatch(nameNorm, 'proteina') || hasWordMatch(nameNorm, 'protein') || hasWordMatch(nameNorm, 'whey')) {
+            reasons.push('Suplemento proteico práctico para cubrir requerimientos diarios de proteína y apoyar la recuperación muscular.');
+            recommendations.push('Ajustar la porción a tu ingesta total diaria de proteínas.');
+        } else if (hasWordMatch(nameNorm, 'pre-workout') || hasWordMatch(nameNorm, 'pre entreno')) {
+            reasons.push('Fórmula estimulante diseñada para el rendimiento agudo; vigilar la dosis total de cafeína.');
+            recommendations.push('Evitar su consumo dentro de las 6 horas previas al sueño.');
+            rating = Math.min(rating, 3);
+            warnings.push('Puede contener altas dosis de estimulantes (cafeína)');
         } else {
-            reasons.push('Suplemento dietético para necesidades específicas.');
-            recommendations.push('Consultar con un nutricionista para ajustar la dosis.');
+            reasons.push(
+                hasIngredients
+                    ? 'Suplemento nutricional orientado a necesidades específicas.'
+                    : 'Suplemento con lista de ingredientes incompleta en la fuente.'
+            );
+            recommendations.push('Verificar dosis y compatibilidad con tu nutricionista o médico.');
         }
+
+        if (flagged.length >= 2 && !verifiedData) {
+            rating = Math.max(2, rating - 1);
+            reasons.push(`Contiene ${flagged.length} aditivos o edulcorantes de atención.`);
+            warnings.push('Contiene edulcorantes o aditivos artificiales');
+        }
+
+        const status = rating >= 4 ? 'good' : rating === 3 ? 'regular' : 'bad';
 
         return {
             status,
@@ -165,109 +1057,75 @@ class AIService {
             groups: [
                 {
                     type: 'Uso Deportivo / Salud',
-                    rating: rating,
+                    rating,
                     explanation: reasons.join(' '),
-                    recommendations: recommendations.join(' ')
-                }
-            ],
-            warnings: ['Los suplementos no reemplazan una dieta equilibrada.'],
-            contraindications: ['No recomendado para menores de 18 años sin supervisión profesional.']
-        };
-    }
-
-    evaluateFood(product) {
-        const info = product.details?.nutritionalInfo || {};
-        const sugar = info.sugar || 0;
-        const fats = info.fats || 0;
-        const calories = info.calories || 0;
-        const sodium = info.sodium || 0;
-
-        let status = 'good';
-        let rating = 5;
-        const reasons = [];
-
-        if (sugar > 15) {
-            reasons.push('alto contenido de azúcar');
-            rating -= 2;
-        }
-        if (sodium > 0.4) {
-            reasons.push('elevado nivel de sodio');
-            rating -= 1;
-        }
-        if (fats > 20) {
-            reasons.push('muchas grasas saturadas');
-            rating -= 1;
-        }
-
-        if (rating <= 2) status = 'bad';
-        else if (rating <= 4) status = 'regular';
-
-        return {
-            status,
-            score: rating,
-            groups: [
-                {
-                    type: 'Nutrición',
-                    rating: rating,
-                    explanation: reasons.length > 0
-                        ? `Este producto es ${status} debido a ${reasons.join(' y ')}.`
-                        : 'Este producto tiene un excelente perfil nutricional.',
-                    recommendations: status === 'bad'
-                        ? 'Uso ocasional recomendado. Priorizar versiones bajas en azúcar.'
-                        : 'Puede formar parte de una dieta equilibrada.'
+                    recommendations: recommendations.join(' '),
                 },
-                {
-                    type: 'Diabéticos',
-                    rating: sugar > 10 ? 1 : 5,
-                    explanation: sugar > 10 ? 'Contiene azúcares que pueden elevar la glucosa rápidamente.' : 'Bajo en azúcar, apto para la mayoría de dietas controladas.',
-                    recommendations: sugar > 10 ? 'Evitar o consultar con su médico.' : 'Uso seguro bajo supervisión.'
-                }
             ],
-            warnings: sugar > 20 ? ['Alto en azúcares'] : [],
-            contraindications: []
+            warnings,
+            contraindications,
         };
     }
 
-    evaluateCosmetic(product) {
+    evaluateCosmetic(product, verifiedData = null) {
         const ingredients = product.details?.ingredients || [];
-        const controversial = ['paraben', 'sulfate', 'silicone', 'alcohol'];
-        const found = ingredients.filter(i =>
-            controversial.some(c => i.toLowerCase().includes(c))
-        );
+        const found = ingredients.filter((i) => isConcerningCosmeticIngredient(i));
+        const hasIngredients = ingredients.length > 0;
 
-        let status = 'good';
-        let rating = 5;
+        let rating;
+        let explanation;
+        let recommendations;
+        const warnings = [];
 
-        if (found.length > 2) {
-            status = 'bad';
+        if (!hasIngredients) {
+            rating = verifiedData ? 5 : 3;
+            explanation = verifiedData
+                ? 'Producto verificado por SaludAppble con estándares de seguridad dermatológica.'
+                : 'No se encontró la lista INCI completa para este producto.';
+            recommendations = 'Revisa el listado INCI en el envase si tienes alergias conocidas.';
+        } else if (verifiedData && found.length === 0) {
+            rating = 5;
+            explanation = 'Fórmula dermatológicamente limpia, sin sulfatos agresivos, parabenos ni alcohol secante.';
+            recommendations = 'Excelente opción para el uso diario.';
+        } else if (found.length >= 3) {
             rating = 2;
+            explanation = `Se detectaron ${found.length} ingredientes potencialmente irritantes o cuestionados (${found.slice(0, 3).join(', ')}).`;
+            recommendations = 'Realizar una prueba de parche en el antebrazo o evaluar alternativas más suaves.';
+            warnings.push('Contiene varios ingredientes irritantes o controversiales');
         } else if (found.length > 0) {
-            status = 'regular';
             rating = 3;
+            explanation = `Contiene ${found.length} componente${found.length > 1 ? 's' : ''} de atención (${found.join(', ')}) que pueden sensibilizar pieles reactivas.`;
+            recommendations = 'Usar con precaución si tienes piel sensible, atópica o rosácea.';
+            warnings.push('Contiene ingredientes de atención dermatológica');
+        } else {
+            rating = 5;
+            explanation = 'Fórmula limpia y biocompatible sin los principales irritantes o conservantes controversiales.';
+            recommendations = 'Adecuado para uso diario en la mayoría de los tipos de piel.';
         }
+
+        const status = rating >= 4 ? 'good' : rating === 3 ? 'regular' : 'bad';
 
         return {
             status,
             score: rating,
             groups: [
                 {
-                    type: 'Seguridad Química',
-                    rating: rating,
-                    explanation: found.length > 0
-                        ? `Contiene ingredientes como ${found.join(', ')} que pueden ser irritantes.`
-                        : 'Ingredientes limpios y seguros para la mayoría de pieles.',
-                    recommendations: found.length > 0
-                        ? 'Realizar una prueba en el antebrazo antes de usar.'
-                        : 'Ideal para uso diario.'
-                }
+                    type: 'Seguridad Dermatológica',
+                    rating,
+                    explanation,
+                    recommendations,
+                },
             ],
-            warnings: found.length > 0 ? ['Contiene químicos irritantes'] : [],
-            contraindications: []
+            warnings,
+            contraindications: [],
         };
     }
 
     evaluateMedication(product) {
-        // Las medicinas siempre requieren precaución, así que el status es 'regular' por defecto a menos que sea algo muy común
+        const labelWarnings = Array.isArray(product?.details?.warnings)
+            ? product.details.warnings.filter(Boolean).slice(0, 2)
+            : [];
+
         return {
             status: 'regular',
             score: 3,
@@ -275,18 +1133,18 @@ class AIService {
                 {
                     type: 'Uso Clínico',
                     rating: 4,
-                    explanation: 'Medicamento registrado con principios activos validados.',
-                    recommendations: 'Seguir estrictamente la dosis prescrita por su médico.'
+                    explanation: 'Medicamento con principios activos registrados. Su seguridad depende de la dosis e indicación clínica.',
+                    recommendations: 'Seguir estrictamente la posología indicada por tu médico o químico farmacéutico.',
                 },
                 {
-                    type: 'Seguridad',
+                    type: 'Seguridad Farmacológica',
                     rating: 3,
-                    explanation: 'Todo medicamento puede tener efectos secundarios.',
-                    recommendations: 'No automedicarse. Leer el prospecto adjunto.'
-                }
+                    explanation: 'Todo medicamento puede producir efectos adversos o interacciones con otros fármacos.',
+                    recommendations: 'No automedicarse. Leer el folleto informativo completo antes de usar.',
+                },
             ],
-            warnings: ['Requiere receta médica o supervisión'],
-            contraindications: ['Consulte el prospecto para ver interacciones con otros fármacos']
+            warnings: ['Uso responsable bajo orientación médica o farmacéutica', ...labelWarnings],
+            contraindications: ['Verifica posibles interacciones medicamentosas y alergias con un profesional de la salud.'],
         };
     }
 
@@ -298,298 +1156,1087 @@ class AIService {
                 {
                     type: 'Evaluación General',
                     rating: 3,
-                    explanation: 'Información limitada para este tipo de producto.',
-                    recommendations: 'Investigar más sobre sus componentes específicos.'
-                }
+                    explanation: 'Información limitada para clasificar completamente este producto.',
+                    recommendations: 'Revisa directamente la etiqueta del fabricante antes de su uso.',
+                },
             ],
             warnings: [],
-            contraindications: []
+            contraindications: [],
         };
     }
 
-    detectSubCategory(name, category, ingredients) {
-        const n = name.toLowerCase();
-        const i = ingredients.map(ing => ing.toLowerCase()).join(' ');
+    /**
+     * Generates personalized alerts and tailored evaluation groups for active flags in `userProfile`.
+     */
+    evaluateUserProfile(product, category, seals, verifiedData, userProfile) {
+        const personalAlerts = [];
+        const personalGroups = [];
 
-        // --- HIGIENE Y BELLEZA ---
-        if (category === 'higiene' || category === 'cosmetico') {
-            if (this.matches(n, ['solar', 'bloqueador', 'sun', 'spf', 'uv', 'protección'])) return 'sun-care';
-            if (this.matches(n, ['pasta', 'diente', 'dentífrico', 'oral', 'enjuague', 'bucal', 'bocal'])) return 'oral-care';
-            if (this.matches(n, ['shampoo', 'champú', 'acondicionador', 'pelo', 'cabello', 'capilar', 'mascarilla'])) return 'hair-care';
-            if (this.matches(n, ['desodorante', 'antitranspirante', 'axila'])) return 'deodorant';
-            if (this.matches(n, ['cara', 'facial', 'rostro', 'serum', 'tónico', 'contorno'])) return 'skincare-face';
-            if (this.matches(n, ['perfume', 'colonia', 'fragancia', 'eaud', 'parfum'])) return 'fragrance';
-            if (this.matches(n, ['maquillaje', 'base', 'labial', 'sombras', 'rimel', 'mascara', 'polvo'])) return 'makeup';
-            if (this.matches(n, ['jabon', 'jabón', 'gel', 'ducha', 'baño', 'corporal'])) return 'body-wash';
-            return 'skincare-general'; // Default for cosmetics
+        if (!userProfile || typeof userProfile !== 'object') {
+            return { personalAlerts, personalGroups };
         }
 
-        // --- ALIMENTOS ---
+        const ingredients = product?.details?.ingredients || product?.ingredients || [];
+        const allergens = product?.allergens || [];
+        const activeIngredients = (product?.details?.activeIngredients || []).map((a) =>
+            typeof a === 'string' ? a : a?.name || ''
+        );
+        const allTextItems = [...ingredients, ...allergens, ...activeIngredients];
+        const allWithName = [...allTextItems, product?.name || ''];
+        const metrics = extractNutritionMetrics(product);
+        const subCategory = this.detectSubCategory(product?.name || '', category, ingredients);
+        const isFoodOrDrink = category === 'alimento' || category === 'bebida';
+        const isIngestible = isFoodOrDrink || category === 'suplemento';
+        const isTopical = category === 'higiene' || category === 'cosmetico';
+        const isLiquid = category === 'bebida' || ['soda', 'water', 'alcohol'].includes(subCategory);
+
+        // 1. DIABETIC
+        if (userProfile.diabetic && isIngestible) {
+            const highGiIngredients = findMatchingItems(
+                ingredients,
+                [
+                    'azucar', 'sugar', 'sacarosa', 'sucrose', 'jarabe de maiz', 'corn syrup',
+                    'jmaf', 'hfcs', 'jarabe de glucosa', 'glucose syrup', 'fructosa', 'fructose',
+                    'dextrosa', 'dextrose', 'maltodextrina', 'maltodextrin', 'miel', 'honey',
+                    'jarabe de agave', 'panela', 'melaza',
+                ],
+                (norm) => (hasWordMatch(norm, 'sin azucar') || hasWordMatch(norm, 'sugar free') ? '' : norm)
+            );
+            const hasSugarSeal = seals.some((s) => s.key === 'sugars');
+            const sugarVal = metrics.sugar;
+
+            if (hasSugarSeal || (sugarVal !== null && sugarVal >= (isLiquid ? 5 : 10))) {
+                personalAlerts.push({
+                    profileKey: 'diabetic',
+                    severity: 'high',
+                    title: 'Alto impacto glucémico',
+                    detail: `Contiene ${sugarVal !== null ? `${sugarVal.toFixed(1)} g de azúcares por 100 ${isLiquid ? 'ml' : 'g'}` : 'azúcares elevados'}${highGiIngredients.length ? ` (${highGiIngredients.slice(0, 2).join(', ')})` : ''}. Puede generar picos rápidos de glucosa.`,
+                });
+                personalGroups.push({
+                    type: 'Diabéticos / Control Glucémico',
+                    rating: 1,
+                    explanation: 'Alto aporte de azúcares o carbohidratos de rápida absorción no recomendable para control glucémico.',
+                    recommendations: 'Evitar o reemplazar por versiones sin azúcares añadidos y ricas en fibra.',
+                });
+            } else if (highGiIngredients.length > 0 || (sugarVal !== null && sugarVal >= 5)) {
+                personalAlerts.push({
+                    profileKey: 'diabetic',
+                    severity: 'medium',
+                    title: 'Presencia de azúcares o alto índice glucémico',
+                    detail: highGiIngredients.length > 0
+                        ? `Incluye ${highGiIngredients.slice(0, 3).join(', ')}. Controla el tamaño de la porción.`
+                        : `Aporta ${sugarVal.toFixed(1)} g de azúcar por 100 g. Modera la porción.`,
+                });
+                personalGroups.push({
+                    type: 'Diabéticos / Control Glucémico',
+                    rating: 3,
+                    explanation: 'Contiene ingredientes con potencial de elevar la glucemia si se excede la porción.',
+                    recommendations: 'Acompañar con proteína o fibra y monitorear la porción.',
+                });
+            } else if (metrics.hasData || ingredients.length > 0) {
+                personalGroups.push({
+                    type: 'Diabéticos / Control Glucémico',
+                    rating: 5,
+                    explanation: 'Bajo contenido de azúcares y sin jarabes de alto índice glucémico detectados.',
+                    recommendations: 'Opción favorable dentro de un plan de control glucémico.',
+                });
+            }
+        }
+
+        // 2. HYPERTENSIVE
+        if (userProfile.hypertensive && isIngestible) {
+            const hasSodiumSeal = seals.some((s) => s.key === 'sodium');
+            const sodiumMg = metrics.sodiumMg;
+            const sodiumAdditives = findMatchingItems(ingredients, [
+                'glutamato monosodico', 'monosodium glutamate', 'msg', 'e621',
+                'nitrito de sodio', 'sodium nitrite', 'e250', 'benzoato de sodio', 'e211',
+                'salsa de soja', 'soy sauce',
+            ]);
+            const stimulantHits = findMatchingItems(allWithName, ['cafeina', 'caffeine', 'guarana', 'pre-workout', 'pre entreno', 'energetica']);
+
+            if (hasSodiumSeal || (sodiumMg !== null && sodiumMg >= (isLiquid ? 100 : 400))) {
+                personalAlerts.push({
+                    profileKey: 'hypertensive',
+                    severity: 'high',
+                    title: 'Alto en sodio para hipertensión',
+                    detail: `Aporta ${sodiumMg !== null ? `${Math.round(sodiumMg)} mg de sodio por 100 ${isLiquid ? 'ml' : 'g'}` : 'niveles elevados de sodio'}, superando el umbral recomendado para presión arterial controlada.`,
+                });
+                personalGroups.push({
+                    type: 'Hipertensión / Control de Sodio',
+                    rating: 1,
+                    explanation: 'Contenido elevado de sodio que puede favorecer la elevación de la presión arterial y retención de líquidos.',
+                    recommendations: 'Evitar consumo frecuente y buscar alternativas reducidas en sodio.',
+                });
+            } else if ((sodiumMg !== null && sodiumMg >= 250) || sodiumAdditives.length > 0 || stimulantHits.length > 0) {
+                const detailParts = [];
+                if (sodiumMg !== null && sodiumMg >= 250) detailParts.push(`sodio moderado (${Math.round(sodiumMg)} mg/100g)`);
+                if (sodiumAdditives.length > 0) detailParts.push(`aditivos sódicos (${sodiumAdditives.slice(0, 2).join(', ')})`);
+                if (stimulantHits.length > 0) detailParts.push('estimulantes que pueden elevar transitoriamente la presión');
+                personalAlerts.push({
+                    profileKey: 'hypertensive',
+                    severity: 'medium',
+                    title: 'Precaución por sodio o estimulantes',
+                    detail: `Se detectó ${detailParts.join(' y ')}.`,
+                });
+                personalGroups.push({
+                    type: 'Hipertensión / Control de Sodio',
+                    rating: 3,
+                    explanation: `Requiere moderación debido a ${detailParts.join(' y ')}.`,
+                    recommendations: 'Controlar la porción y el total de sodio del resto del día (<2000 mg/día).',
+                });
+            } else if (metrics.hasData) {
+                personalGroups.push({
+                    type: 'Hipertensión / Control de Sodio',
+                    rating: 5,
+                    explanation: 'Bajo contenido de sodio y libre de potenciadores sódicos críticos.',
+                    recommendations: 'Compatible con una alimentación orientada al cuidado de la presión arterial.',
+                });
+            }
+        }
+
+        // 3. CELIAC / GLUTEN-FREE
+        if (userProfile.celiac && (isIngestible || subCategory === 'oral-care')) {
+            const nameAndBadges = normalizeText(`${product?.name || ''} ${(verifiedData?.badges || []).join(' ')} ${(verifiedData?.tags || []).join(' ')}`);
+            const declaredGlutenFree =
+                hasWordMatch(nameAndBadges, 'sin gluten') ||
+                hasWordMatch(nameAndBadges, 'gluten free') ||
+                hasWordMatch(nameAndBadges, 'gluten_free') ||
+                hasWordMatch(nameAndBadges, 'libre de gluten');
+
+            const glutenHits = findMatchingItems(
+                allTextItems,
+                [
+                    'gluten', 'trigo', 'wheat', 'harina de trigo', 'wheat flour',
+                    'cebada', 'barley', 'centeno', 'rye', 'espelta', 'spelt',
+                    'kamut', 'triticale', 'malta', 'malt', 'semola', 'semolina',
+                    'cuscus', 'bulgur', 'seitan',
+                ],
+                (norm) => (hasWordMatch(norm, 'sin gluten') || hasWordMatch(norm, 'gluten free') ? '' : norm)
+            );
+            const oatHits = findMatchingItems(allTextItems, ['avena', 'oats', 'oat']);
+
+            if (glutenHits.length > 0 && !declaredGlutenFree) {
+                personalAlerts.push({
+                    profileKey: 'celiac',
+                    severity: 'high',
+                    title: 'Contiene gluten o cereales con gluten',
+                    detail: `Detectado: ${glutenHits.slice(0, 3).join(', ')}. No apto para enfermedad celíaca.`,
+                });
+                personalGroups.push({
+                    type: 'Celíaco / Sin Gluten',
+                    rating: 1,
+                    explanation: `Contiene ingredientes con gluten (${glutenHits.slice(0, 3).join(', ')}).`,
+                    recommendations: 'No consumir. Elegir productos con certificación oficial libre de gluten.',
+                });
+            } else if (oatHits.length > 0 && !declaredGlutenFree) {
+                personalAlerts.push({
+                    profileKey: 'celiac',
+                    severity: 'medium',
+                    title: 'Contiene avena (verificar certificación sin gluten)',
+                    detail: 'La avena suele presentar contaminación cruzada con trigo si no está certificada libre de gluten.',
+                });
+                personalGroups.push({
+                    type: 'Celíaco / Sin Gluten',
+                    rating: 3,
+                    explanation: 'Incluye avena sin declaración explícita de certificación libre de gluten.',
+                    recommendations: 'Confirmar el sello de espiga barrada o certificación sin TACC en el envase.',
+                });
+            } else if (ingredients.length > 0 || declaredGlutenFree) {
+                personalGroups.push({
+                    type: 'Celíaco / Sin Gluten',
+                    rating: declaredGlutenFree ? 5 : 4,
+                    explanation: declaredGlutenFree
+                        ? 'Producto declarado libre de gluten y sin cereales con gluten en la lista.'
+                        : 'No se detectan cereales con gluten en los ingredientes declarados.',
+                    recommendations: 'Confirmar siempre en el envase la ausencia de trazas o contaminación cruzada.',
+                });
+            }
+        }
+
+        // 4. LACTOSE INTOLERANT
+        if (userProfile.lactoseIntolerant && isIngestible) {
+            const nameNorm = normalizeText(product?.name || '');
+            const declaredLactoseFree =
+                hasWordMatch(nameNorm, 'sin lactosa') ||
+                hasWordMatch(nameNorm, 'lactose free') ||
+                hasWordMatch(nameNorm, 'deslactosada') ||
+                hasWordMatch(nameNorm, 'deslactosado');
+
+            const dairyHits = findMatchingItems(
+                allTextItems,
+                [
+                    'lactosa', 'lactose', 'leche', 'milk', 'suero de leche', 'whey',
+                    'whey protein', 'crema de leche', 'nata', 'mantequilla', 'butter',
+                    'queso', 'cheese', 'yogur', 'yogurt', 'caseina', 'casein',
+                    'caseinato', 'lactosuero', 'leche en polvo', 'milk powder', 'buttermilk',
+                ],
+                stripPlantDairyExceptions
+            );
+
+            if (dairyHits.length > 0 && !declaredLactoseFree) {
+                const onlyIsolate =
+                    dairyHits.every((d) => normalizeText(d).includes('isolate') || normalizeText(d).includes('aislado'));
+                personalAlerts.push({
+                    profileKey: 'lactoseIntolerant',
+                    severity: onlyIsolate ? 'medium' : 'high',
+                    title: onlyIsolate ? 'Derivado lácteo aislado (baja lactosa)' : 'Contiene lactosa o derivados lácteos',
+                    detail: onlyIsolate
+                        ? `Detectado: ${dairyHits.join(', ')}. El aislado contiene trazas mínimas de lactosa; evaluar según tu sensibilidad.`
+                        : `Detectado: ${dairyHits.slice(0, 3).join(', ')}. Puede provocar malestar digestivo.`,
+                });
+                personalGroups.push({
+                    type: 'Intolerancia a la Lactosa',
+                    rating: onlyIsolate ? 3 : 1,
+                    explanation: `Contiene derivados lácteos (${dairyHits.slice(0, 3).join(', ')}).`,
+                    recommendations: onlyIsolate
+                        ? 'Probar tolerancia en pequeña dosis o preferir proteínas vegetales.'
+                        : 'Evitar o preferir versiones sin lactosa / de origen vegetal.',
+                });
+            } else if (ingredients.length > 0 || declaredLactoseFree) {
+                personalGroups.push({
+                    type: 'Intolerancia a la Lactosa',
+                    rating: 5,
+                    explanation: declaredLactoseFree
+                        ? 'Producto declarado sin lactosa.'
+                        : 'No se detectaron lácteos ni lactosa en los ingredientes listados.',
+                    recommendations: 'Apto según los ingredientes disponibles; revisar trazas en envase.',
+                });
+            }
+        }
+
+        // 5. VEGAN
+        if (userProfile.vegan && category !== 'medicamento') {
+            const isVerifiedVegan = verifiedData?.badges?.includes('vegan');
+            const animalPatterns = isTopical
+                ? [
+                    'cera alba', 'beeswax', 'cera de abeja', 'lanolina', 'lanolin',
+                    'carmin', 'carmine', 'cochinilla', 'ci 75470', 'colageno', 'collagen',
+                    'queratina', 'keratin', 'seda', 'silk', 'miel', 'honey',
+                    'propoleo', 'propolis', 'sebo', 'tallow', 'sodium tallowate',
+                    'leche', 'milk', 'snail secretion', 'baba de caracol',
+                ]
+                : [
+                    'carne', 'pollo', 'res', 'cerdo', 'pescado', 'atun', 'salmon',
+                    'mariscos', 'camaron', 'anchoa', 'huevo', 'huevos', 'egg', 'eggs',
+                    'clara de huevo', 'claras de huevo', 'yema de huevo', 'albumina',
+                    'leche', 'milk', 'queso', 'cheese', 'mantequilla', 'butter',
+                    'yogur', 'yogurt', 'suero de leche', 'whey', 'caseina', 'casein',
+                    'lactosa', 'lactose', 'miel', 'honey', 'gelatina', 'gelatin',
+                    'colageno', 'collagen', 'carmin', 'carmine', 'cochinilla', 'e120',
+                    'manteca de cerdo', 'lard', 'sebo', 'tallow', 'aceite de pescado',
+                    'fish oil', 'shellac', 'e904',
+                ];
+
+            const animalHits = isVerifiedVegan
+                ? []
+                : findMatchingItems(allTextItems, animalPatterns, stripPlantDairyExceptions);
+
+            if (animalHits.length > 0) {
+                personalAlerts.push({
+                    profileKey: 'vegan',
+                    severity: 'high',
+                    title: 'No apto para dieta o estilo vegano',
+                    detail: `Contiene ingredientes de origen animal: ${animalHits.slice(0, 3).join(', ')}.`,
+                });
+                personalGroups.push({
+                    type: 'Apto Vegano',
+                    rating: 1,
+                    explanation: `Se detectaron componentes de origen animal (${animalHits.slice(0, 3).join(', ')}).`,
+                    recommendations: 'Buscar una alternativa 100% vegetal certificada.',
+                });
+            } else if (ingredients.length > 0 || isVerifiedVegan) {
+                personalGroups.push({
+                    type: 'Apto Vegano',
+                    rating: 5,
+                    explanation: isVerifiedVegan
+                        ? 'Producto verificado como vegano.'
+                        : 'No se detectaron ingredientes evidentes de origen animal en la lista.',
+                    recommendations: 'En caso de aromas o aditivos genéricos, confirmar el sello vegano en el empaque.',
+                });
+            }
+        }
+
+        // 6. SENSITIVE SKIN
+        if (userProfile.sensitiveSkin && isTopical) {
+            const highSkinIrritants = ingredients.filter((ing) => {
+                const norm = normalizeText(ing);
+                if (isFattyAlcohol(norm) || isBenignCosmeticSodium(norm)) return false;
+                return (
+                    isDryingCosmeticAlcohol(norm) ||
+                    matchesAnyWord(norm, [
+                        'parfum', 'fragrance', 'fragancia',
+                        'sodium lauryl sulfate', 'sodium laureth sulfate', 'sls', 'sles',
+                        'lauril sulfato de sodio', 'methylisothiazolinone', 'methylchloroisothiazolinone',
+                        'formaldehyde', 'formaldehido', 'dmdm hydantoin',
+                    ])
+                );
+            });
+
+            const moderateSkinIrritants = ingredients.filter((ing) => {
+                const norm = normalizeText(ing);
+                if (isFattyAlcohol(norm) || isBenignCosmeticSodium(norm)) return false;
+                return matchesAnyWord(norm, [
+                    'limonene', 'linalool', 'citronellol', 'geraniol', 'eugenol',
+                    'cinnamal', 'coumarin', 'citral', 'benzyl alcohol', 'benzyl salicylate',
+                    'menthol', 'mentol', 'peppermint', 'mentha piperita', 'mentha arvensis',
+                    'essential oil', 'aceite esencial', 'retinol', 'glycolic acid',
+                    'acido glicolico', 'salicylic acid', 'acido salicilico', 'sodium bicarbonate',
+                ]);
+            });
+
+            if (highSkinIrritants.length > 0) {
+                personalAlerts.push({
+                    profileKey: 'sensitiveSkin',
+                    severity: 'high',
+                    title: 'Alto riesgo de irritación en piel sensible',
+                    detail: `Contiene ${highSkinIrritants.slice(0, 3).join(', ')}, conocidos desencadenantes de sequedad o dermatitis de contacto.`,
+                });
+                personalGroups.push({
+                    type: 'Piel Sensible',
+                    rating: 1,
+                    explanation: `Incluye irritantes frecuentes para piel reactiva (${highSkinIrritants.slice(0, 3).join(', ')}).`,
+                    recommendations: 'Preferir fórmulas sin fragancia, sin sulfatos y sin alcohol secante.',
+                });
+            } else if (moderateSkinIrritants.length > 0) {
+                personalAlerts.push({
+                    profileKey: 'sensitiveSkin',
+                    severity: 'medium',
+                    title: 'Posible sensibilidad cutánea',
+                    detail: `Contiene ${moderateSkinIrritants.slice(0, 3).join(', ')}. Introducir gradualmente o probar en una zona pequeña.`,
+                });
+                personalGroups.push({
+                    type: 'Piel Sensible',
+                    rating: 3,
+                    explanation: `Contiene componentes activos o aromáticos naturales (${moderateSkinIrritants.slice(0, 3).join(', ')}) que pueden sensibilizar pieles muy reactivas.`,
+                    recommendations: 'Realizar prueba de parche en el antebrazo durante 24 horas antes de uso frecuente.',
+                });
+            } else if (ingredients.length > 0) {
+                personalGroups.push({
+                    type: 'Piel Sensible',
+                    rating: 5,
+                    explanation: 'Fórmula libre de fragancias, sulfatos agresivos y alcohol secante.',
+                    recommendations: 'Excelente compatibilidad esperada para piel sensible o reactiva.',
+                });
+            }
+        }
+
+        // 7. PREGNANCY / LACTATION
+        if (userProfile.pregnancy) {
+            if (category === 'medicamento') {
+                personalAlerts.push({
+                    profileKey: 'pregnancy',
+                    severity: 'high',
+                    title: 'Precaución farmacológica en embarazo/lactancia',
+                    detail: 'Nunca tomes medicamentos durante el embarazo o lactancia sin validación directa de tu obstetra o matrona.',
+                });
+                personalGroups.push({
+                    type: 'Embarazo y Lactancia',
+                    rating: 2,
+                    explanation: 'Producto farmacéutico que requiere confirmación de seguridad materno-fetal.',
+                    recommendations: 'Consultar siempre con tu médico tratante antes de utilizar.',
+                });
+            } else if (isTopical) {
+                const highPregTopical = findMatchingItems(allTextItems, [
+                    'retinol', 'retinal', 'retinaldehyde', 'retinyl palmitate', 'tretinoin',
+                    'tretinoina', 'isotretinoin', 'adapalene', 'adapaleno', 'retinoid',
+                    'hydroquinone', 'hidroquinona', 'formaldehyde', 'formaldehido',
+                    'phthalate', 'ftalato', 'oxybenzone', 'oxibenzona', 'triclosan',
+                ]);
+                const modPregTopical = findMatchingItems(allTextItems, [
+                    'salicylic acid', 'acido salicilico', 'paraben', 'parabeno',
+                    'methylparaben', 'propylparaben', 'butylparaben',
+                ]);
+
+                if (highPregTopical.length > 0) {
+                    personalAlerts.push({
+                        profileKey: 'pregnancy',
+                        severity: 'high',
+                        title: 'Ingrediente no recomendado en embarazo',
+                        detail: `Detectado: ${highPregTopical.slice(0, 3).join(', ')}. Evitar durante embarazo y consultar alternativas seguras (como ácido azelaico o bakuchiol).`,
+                    });
+                    personalGroups.push({
+                        type: 'Embarazo y Lactancia',
+                        rating: 1,
+                        explanation: `Contiene activos tópicos contraindicados o desaconsejados en gestación (${highPregTopical.slice(0, 3).join(', ')}).`,
+                        recommendations: 'Suspender su uso durante el embarazo y consultar con dermatología/obstetricia.',
+                    });
+                } else if (modPregTopical.length > 0) {
+                    personalAlerts.push({
+                        profileKey: 'pregnancy',
+                        severity: 'medium',
+                        title: 'Revisar uso tópico en embarazo',
+                        detail: `Contiene ${modPregTopical.slice(0, 3).join(', ')}. Consultar concentración y frecuencia segura con tu especialista.`,
+                    });
+                    personalGroups.push({
+                        type: 'Embarazo y Lactancia',
+                        rating: 3,
+                        explanation: `Incluye ${modPregTopical.slice(0, 2).join(', ')}, que amerita precaución en zonas extensas o altas concentraciones.`,
+                        recommendations: 'Confirmar con tu dermatólogo u obstetra antes de uso diario.',
+                    });
+                } else if (ingredients.length > 0) {
+                    personalGroups.push({
+                        type: 'Embarazo y Lactancia',
+                        rating: 5,
+                        explanation: 'No se detectan retinoides, hidroquinona ni otros activos tópicos restringidos en embarazo.',
+                        recommendations: 'Fórmula generalmente compatible; ante dudas puntuales consulta con tu profesional.',
+                    });
+                }
+            } else if (isIngestible) {
+                const isAlcohol = subCategory === 'alcohol' || findMatchingItems(allWithName, ['vino', 'cerveza', 'licor', 'vodka', 'whisky', 'pisco', 'ron', 'gin']).length > 0;
+                const caffeineHits = findMatchingItems(allWithName, ['cafeina', 'caffeine', 'guarana', 'taurina', 'energetica', 'pre-workout', 'pre entreno']);
+                const cautionFoodHits = findMatchingItems(allTextItems, ['aspartamo', 'aspartame', 'sacarina', 'ciclamato', 'nitrito', 'e250', 'ashwagandha', 'melatonina']);
+
+                if (isAlcohol) {
+                    personalAlerts.push({
+                        profileKey: 'pregnancy',
+                        severity: 'high',
+                        title: 'Evitar alcohol en embarazo y lactancia',
+                        detail: 'No existe un nivel seguro de consumo de alcohol durante la gestación.',
+                    });
+                    personalGroups.push({
+                        type: 'Embarazo y Lactancia',
+                        rating: 1,
+                        explanation: 'Producto con contenido alcohólico contraindicado en embarazo.',
+                        recommendations: 'Evitar completamente y elegir bebidas 0,0% sin alcohol.',
+                    });
+                } else if (caffeineHits.length > 0 || subCategory === 'pre-workout') {
+                    const isEnergyOrPre = subCategory === 'pre-workout' || hasWordMatch(normalizeText(product?.name || ''), 'energetica');
+                    personalAlerts.push({
+                        profileKey: 'pregnancy',
+                        severity: isEnergyOrPre ? 'high' : 'medium',
+                        title: isEnergyOrPre ? 'Estimulantes elevados no recomendados en embarazo' : 'Contiene cafeína (moderar ingesta)',
+                        detail: isEnergyOrPre
+                            ? 'Las bebidas energéticas y pre-entrenos concentran estimulantes no recomendados en embarazo o lactancia.'
+                            : 'Durante el embarazo se recomienda no superar 200 mg totales de cafeína al día.',
+                    });
+                    personalGroups.push({
+                        type: 'Embarazo y Lactancia',
+                        rating: isEnergyOrPre ? 1 : 3,
+                        explanation: `Presencia de estimulantes (${caffeineHits.slice(0, 2).join(', ')}).`,
+                        recommendations: isEnergyOrPre
+                            ? 'Evitar durante gestación y lactancia.'
+                            : 'Contabilizar dentro del límite diario máximo de 200 mg de cafeína.',
+                    });
+                } else if (cautionFoodHits.length > 0 || subCategory === 'processed-meat') {
+                    personalAlerts.push({
+                        profileKey: 'pregnancy',
+                        severity: 'medium',
+                        title: 'Precaución alimentaria en embarazo',
+                        detail: subCategory === 'processed-meat'
+                            ? 'Embutidos y carnes procesadas requieren precaución por nitritos y seguridad microbiológica (consumir siempre bien cocidos).'
+                            : `Contiene ${cautionFoodHits.slice(0, 2).join(', ')}; conviene moderar o consultar con tu médico.`,
+                    });
+                    personalGroups.push({
+                        type: 'Embarazo y Lactancia',
+                        rating: 3,
+                        explanation: 'Contiene componentes que ameritan moderación o consulta obstétrica.',
+                        recommendations: 'Priorizar alimentos frescos, bien cocidos y mínimamente procesados.',
+                    });
+                } else if (metrics.hasData || ingredients.length > 0) {
+                    personalGroups.push({
+                        type: 'Embarazo y Lactancia',
+                        rating: 5,
+                        explanation: 'Sin alertas específicas detectadas de alcohol, exceso de cafeína o ingredientes restringidos.',
+                        recommendations: 'Mantener higiene alimentaria y variedad nutricional.',
+                    });
+                }
+            }
+        }
+
+        // 8. ATHLETE
+        if (userProfile.athlete && isIngestible) {
+            const nameNorm = normalizeText(product?.name || '');
+            const isHighProtein = (metrics.proteins !== null && metrics.proteins >= 15) || subCategory === 'protein';
+            const isCreatine = subCategory === 'creatine' || hasWordMatch(nameNorm, 'creatina');
+            const isAlcohol = subCategory === 'alcohol';
+            const hasTransFat = findMatchingItems(ingredients, ['grasas trans', 'trans fat', 'parcialmente hidrogenado']).length > 0;
+
+            if (isAlcohol || hasTransFat || (seals.length >= 3 && !isHighProtein)) {
+                personalAlerts.push({
+                    profileKey: 'athlete',
+                    severity: 'medium',
+                    title: 'Perfil poco favorable para rendimiento deportivo',
+                    detail: isAlcohol
+                        ? 'El alcohol interfiere con la síntesis proteica, la hidratación y la calidad del sueño reparador.'
+                        : 'Alta densidad de sellos críticos o grasas industriales con bajo aporte para recuperación muscular.',
+                });
+                personalGroups.push({
+                    type: 'Perfil Deportista',
+                    rating: 2,
+                    explanation: 'Aporte limitado para recuperación muscular o composición corporal deportiva.',
+                    recommendations: 'Priorizar fuentes ricas en proteína completa, carbohidratos complejos y electrolitos.',
+                });
+            } else if (isCreatine || isHighProtein) {
+                personalGroups.push({
+                    type: 'Perfil Deportista',
+                    rating: 5,
+                    explanation: isCreatine
+                        ? 'Ergogénico de categoría A con evidencia robusta para fuerza, potencia y recuperación.'
+                        : `Aporte proteico destacado${metrics.proteins ? ` (${metrics.proteins.toFixed(1)} g / 100 g)` : ''} ideal para síntesis y reparación muscular.`,
+                    recommendations: isCreatine
+                        ? 'Consumir diariamente (3-5 g) junto a buena hidratación.'
+                        : 'Excelente opción post-entrenamiento o para alcanzar tu meta proteica diaria.',
+                });
+            } else if (metrics.hasData) {
+                const athleteRating = seals.length <= 1 ? 4 : 3;
+                personalGroups.push({
+                    type: 'Perfil Deportista',
+                    rating: athleteRating,
+                    explanation:
+                        metrics.carbs !== null && metrics.carbs >= 30 && seals.length <= 1
+                            ? 'Buena fuente de carbohidratos para recarga de glucógeno alrededor del entrenamiento.'
+                            : 'Perfil nutricional intermedio para uso deportivo general.',
+                    recommendations: 'Ajustar el momento de consumo según intensidad de tu entrenamiento.',
+                });
+            }
+        }
+
+        return { personalAlerts, personalGroups };
+    }
+
+    /**
+     * Collects critical ingredients cleanly (using accurate exception-aware rules)
+     * plus any concerning E-codes listed in `product.additives`.
+     */
+    findCriticalIngredients(product, category) {
+        const ingredients = product?.details?.ingredients || product?.ingredients || [];
+        const additives = product?.additives || [];
+        const isFoodLike = category === 'alimento' || category === 'bebida' || category === 'suplemento';
+
+        const hits = [];
+        for (const item of ingredients) {
+            if (!item || typeof item !== 'string') continue;
+            const bad = isFoodLike ? isConcerningFoodIngredient(item) : isConcerningCosmeticIngredient(item);
+            if (bad) {
+                hits.push(item.trim());
+            }
+        }
+
+        if (isFoodLike) {
+            for (const code of additives) {
+                if (!code || typeof code !== 'string') continue;
+                if (CONCERNING_ENUMBER_REGEX.test(normalizeText(code))) {
+                    const formatted = code.trim().toUpperCase();
+                    if (!hits.some((h) => normalizeText(h).includes(normalizeText(formatted)))) {
+                        hits.push(formatted);
+                    }
+                }
+            }
+        }
+
+        return Array.from(new Set(hits));
+    }
+
+    detectSubCategory(name, category, ingredients = []) {
+        const n = normalizeText(name);
+
+        if (category === 'higiene' || category === 'cosmetico') {
+            if (this.matches(n, ['solar', 'bloqueador', 'sun', 'spf', 'fps', 'uv', 'anthelios', 'proteccion solar'])) return 'sun-care';
+            if (this.matches(n, ['pasta dental', 'dentifrico', 'diente', 'oral', 'enjuague bucal', 'bucal'])) return 'oral-care';
+            if (this.matches(n, ['shampoo', 'champu', 'acondicionador', 'pelo', 'cabello', 'capilar', 'mascarilla capilar'])) return 'hair-care';
+            if (this.matches(n, ['desodorante', 'deodorant', 'antitranspirante', 'axila'])) return 'deodorant';
+            if (this.matches(n, ['cara', 'facial', 'rostro', 'serum', 'tonico', 'contorno', 'cleanser', 'limpiador'])) return 'skincare-face';
+            if (this.matches(n, ['perfume', 'colonia', 'fragancia', 'eau de', 'parfum'])) return 'fragrance';
+            if (this.matches(n, ['maquillaje', 'base', 'labial', 'sombras', 'rimel', 'mascara', 'polvo facial'])) return 'makeup';
+            if (this.matches(n, ['jabon', 'soap', 'gel de ducha', 'ducha', 'bano', 'corporal', 'body wash'])) return 'body-wash';
+            return 'skincare-general';
+        }
+
         if (category === 'alimento' || category === 'bebida') {
-            if (this.matches(n, ['refresco', 'soda', 'gaseosa', 'cola', 'bebida', 'energética'])) return 'soda';
+            if (this.matches(n, ['vino', 'cerveza', 'licor', 'vodka', 'whisky', 'pisco', 'ron', 'gin'])) return 'alcohol';
+            if (this.matches(n, ['agua', 'water']) && !this.matches(n, ['aguacate', 'avocado'])) return 'water';
+            if (this.matches(n, ['refresco', 'soda', 'gaseosa', 'cola', 'bebida', 'energetica', 'jugo', 'nectar'])) return 'soda';
             if (this.matches(n, ['leche', 'yogur', 'yogurt', 'queso', 'mantequilla', 'lacteo', 'nata'])) return 'dairy';
-            if (this.matches(n, ['jamón', 'salchicha', 'embutido', 'carne', 'tocino', 'chorizo', 'pavo'])) return 'processed-meat';
-            if (this.matches(n, ['cereal', 'avena', 'granola', 'trigo', 'maíz', 'arroz', 'pasta', 'harina', 'pan'])) return 'grains';
-            if (this.matches(n, ['salsa', 'ketchup', 'mayonesa', 'mostaza', 'aderezo', 'vinagreta', 'soja'])) return 'sauce';
-            if (this.matches(n, ['chicle', 'gum', 'gomita', 'goma de mascar', 'caramelo', 'pastilla', 'mints', 'candy'])) return 'snack-sweet'; // Candy maps to snack-sweet (strictness 5)
-            if (this.matches(n, ['dulce', 'galleta', 'chocolate', 'bombón', 'confite', 'postre', 'pastel'])) return 'snack-sweet';
-            if (this.matches(n, ['papas', 'fritas', 'chips', 'nachos', 'salado', 'snack'])) return 'snack-salty';
-            if (this.matches(n, ['vino', 'cerveza', 'licor', 'alcohol', 'vodka', 'whisky'])) return 'alcohol';
-            if (this.matches(n, ['agua', 'mineral'])) return 'water';
+            if (this.matches(n, ['jamon', 'salchicha', 'vienesa', 'embutido', 'carne', 'tocino', 'chorizo', 'salame'])) return 'processed-meat';
+            if (this.matches(n, ['cereal', 'avena', 'granola', 'trigo', 'maiz', 'arroz', 'pasta', 'harina', 'pan'])) return 'grains';
+            if (this.matches(n, ['salsa', 'ketchup', 'mayonesa', 'mayo', 'mostaza', 'aderezo', 'vinagreta'])) return 'sauce';
+            if (this.matches(n, ['chicle', 'gomita', 'goma de mascar', 'caramelo', 'mints', 'candy', 'dulce', 'galleta', 'chocolate', 'bombon', 'confite', 'postre', 'pastel', 'bar', 'barra'])) return 'snack-sweet';
+            if (this.matches(n, ['papas fritas', 'chips', 'nachos', 'salado', 'snack', 'mani'])) return 'snack-salty';
             return 'food-general';
         }
 
-        // --- SUPLEMENTOS ---
         if (category === 'suplemento') {
-            if (this.matches(n, ['whey', 'proteína', 'protein', 'aislado'])) return 'protein';
+            if (this.matches(n, ['whey', 'proteina', 'protein', 'aislado'])) return 'protein';
             if (this.matches(n, ['creatina', 'creatine'])) return 'creatine';
-            if (this.matches(n, ['vitamina', 'multivitaminico', 'mineral', 'zinc', 'magnesio', 'hierro'])) return 'vitamin';
-            if (this.matches(n, ['pre-workout', 'pre entreno', 'cafeína', 'caffeine'])) return 'pre-workout';
+            if (this.matches(n, ['vitamina', 'vitamin', 'multivitaminico', 'mineral', 'zinc', 'magnesio', 'hierro', 'omega'])) return 'vitamin';
+            if (this.matches(n, ['pre-workout', 'pre entreno', 'cafeina', 'caffeine'])) return 'pre-workout';
             return 'supplement-general';
+        }
+
+        if (category === 'medicamento') {
+            return 'medicamento';
         }
 
         return 'general';
     }
 
     matches(text, keywords) {
-        return keywords.some(k => text.includes(k));
+        return keywords.some((k) => hasWordMatch(text, normalizeText(k)));
     }
 
     getCategoryRules(subCategory) {
         const rules = {
             // BEBIDAS & ALIMENTOS
             'soda': {
-                strictness: 5, focus: 'Metabolic-Health', pro: 'Diabetólogo o Nutricionista',
-                perspective: 'Bebida con alto potencial de impacto glucémico. El ácido fosfórico y azúcares simples pueden afectar la salud dental y metabólica.'
+                strictness: 5,
+                focus: 'Salud Metabólica',
+                pro: 'Diabetólogo o Nutricionista',
+                perspective: 'Bebida con potencial impacto glucémico y dental. Evaluar azúcares libres, edulcorantes artificiales y ácido fosfórico.',
             },
             'dairy': {
-                strictness: 3, focus: 'Bone-Gut-Health', pro: 'Nutricionista',
-                perspective: 'Fuente primaria de calcio y proteínas. Evaluar contenido de grasas saturadas y lactosa según tolerancia digestiva.'
+                strictness: 3,
+                focus: 'Salud Ósea y Digestiva',
+                pro: 'Nutricionista',
+                perspective: 'Fuente de calcio y proteínas de alto valor biológico. Revisar grasas saturadas, azúcares añadidos y tolerancia a la lactosa.',
             },
             'processed-meat': {
-                strictness: 5, focus: 'Cardiovascular', pro: 'Cardiólogo',
-                perspective: 'Atención al contenido de sodio y nitritos conservantes. Su uso frecuente se asocia con riesgo cardiovascular.'
+                strictness: 5,
+                focus: 'Salud Cardiovascular',
+                pro: 'Cardiólogo o Nutricionista',
+                perspective: 'Atención al sodio elevado, grasas saturadas y nitritos conservantes (E249-E252). Reservar para consumo ocasional.',
             },
             'grains': {
-                strictness: 3, focus: 'Glycemic-Control', pro: 'Nutricionista',
-                perspective: 'Base energética. Preferir versiones integrales para mantener niveles de glucosa estables y mejorar la digestión.'
+                strictness: 3,
+                focus: 'Control Glucémico',
+                pro: 'Nutricionista',
+                perspective: 'Base energética diaria. Preferir granos integrales con buen aporte de fibra para estabilizar la glucosa y mejorar la saciedad.',
             },
             'sauce': {
-                strictness: 4, focus: 'Sodium-Control', pro: 'Nutricionista',
-                perspective: 'Suele ocultar altas cantidades de sodio y azúcares añadidos. Usar con moderación para control de presión arterial.'
+                strictness: 4,
+                focus: 'Control de Sodio y Grasas',
+                pro: 'Nutricionista',
+                perspective: 'Suele concentrar sodio, azúcares ocultos o aceites refinados. Preferir fórmulas cortas con aceite de oliva o aguacate.',
             },
             'snack-sweet': {
-                strictness: 5, focus: 'Metabolic-Health', pro: 'Diabetólogo',
-                perspective: 'Alta densidad calórica con baja saciedad. Provoca picos de insulina que favorecen el almacenamiento de grasa.'
+                strictness: 5,
+                focus: 'Salud Metabólica',
+                pro: 'Nutricionista o Diabetólogo',
+                perspective: 'Vigilar densidad calórica, azúcares añadidos y aceites refinados. Priorizar opciones con proteína real, cacao puro y fibra.',
             },
             'snack-salty': {
-                strictness: 5, focus: 'Cardiovascular', pro: 'Nutricionista',
-                perspective: 'Grasas inflamatorias y exceso de sodio. Impacto directo en la retención de líquidos y salud arterial.'
+                strictness: 5,
+                focus: 'Salud Cardiovascular',
+                pro: 'Nutricionista',
+                perspective: 'Frecuente combinación de sodio alto y aceites refinados que impactan la presión arterial y retención de líquidos.',
             },
             'alcohol': {
-                strictness: 5, focus: 'Liver-Health', pro: 'Hepatólogo',
-                perspective: 'Toxina hepática directa. Aporta calorías vacías y deshidrata. Su uso debe ser esporádico y moderado.'
+                strictness: 5,
+                focus: 'Salud Hepática',
+                pro: 'Médico / Hepatólogo',
+                perspective: 'Aporta calorías vacías y exige metabolismo hepático directo. Limitar su consumo y evitar por completo en embarazo.',
             },
             'water': {
-                strictness: 1, focus: 'Hydration', pro: 'Nutricionista',
-                perspective: 'Hidratación pura. Esencial para todas las funciones biológicas.'
+                strictness: 1,
+                focus: 'Hidratación',
+                pro: 'Nutricionista',
+                perspective: 'Hidratación pura esencial para todas las funciones biológicas sin calorías ni aditivos.',
             },
             'food-general': {
-                strictness: 3, focus: 'Nutrition-Balance', pro: 'Nutricionista',
-                perspective: 'Evaluar en el contexto de una dieta balanceada.'
+                strictness: 3,
+                focus: 'Balance Nutricional',
+                pro: 'Nutricionista',
+                perspective: 'Evaluar dentro del patrón alimentario diario priorizando ingredientes reconocibles y mínimos sellos.',
             },
 
-            // BELLEZA Y HIGIENE
+            // BELLEZA E HIGIENE
             'sun-care': {
-                strictness: 5, focus: 'UV-Protection', pro: 'Dermatólogo',
-                perspective: 'Barrera crítica contra daño celular y fotoenvejecimiento. Verificar espectro amplio y fotoestabilidad.'
+                strictness: 5,
+                focus: 'Protección UV',
+                pro: 'Dermatólogo',
+                perspective: 'Barrera fundamental contra fotoenvejecimiento y daño celular. Verificar amplio espectro UVA/UVB y fotoestabilidad.',
             },
             'oral-care': {
-                strictness: 5, focus: 'Oral-Health', pro: 'Odontólogo',
-                perspective: 'Evaluar abrasividad y presencia de flúor/hidroxiapatita para remineralización del esmalte.'
+                strictness: 5,
+                focus: 'Salud Bucal',
+                pro: 'Odontólogo',
+                perspective: 'Evaluar presencia de flúor o hidroxiapatita para remineralización del esmalte y evitar abrasivos o SLS si hay sensibilidad.',
             },
             'hair-care': {
-                strictness: 4, focus: 'Hair-Health', pro: 'Tricólogo',
-                perspective: 'Balance de limpieza y lípidos. Evitar detergentes agresivos si hay sensibilidad capilar.'
+                strictness: 4,
+                focus: 'Salud Capilar',
+                pro: 'Dermatólogo / Tricólogo',
+                perspective: 'Equilibrio entre limpieza y lípidos naturales. Preferir surfactantes suaves si hay cuero cabelludo sensible o cabello teñido.',
             },
             'skincare-face': {
-                strictness: 5, focus: 'Skin-Barrier', pro: 'Dermatólogo',
-                perspective: 'Formulación crítica por absorción directa. Priorizar ingredientes no comedogénicos y biocompatibles.'
+                strictness: 5,
+                focus: 'Barrera Cutánea',
+                pro: 'Dermatólogo',
+                perspective: 'Contacto prolongado en piel facial. Priorizar fórmulas biocompatibles, sin fragancia añadida y con activos respaldados.',
             },
             'deodorant': {
-                strictness: 4, focus: 'Skin-Balance', pro: 'Dermatólogo',
-                perspective: 'Zona de alta absorción. Vigilar irritantes como alcohol o sales de aluminio en pieles sensibles.'
+                strictness: 4,
+                focus: 'Equilibrio Dérmico',
+                pro: 'Dermatólogo',
+                perspective: 'Zona de piel delgada y aplicación diaria. Vigilar alcohol secante, fragancias intensas y tolerancia a sales de aluminio.',
             },
             'fragrance': {
-                strictness: 3, focus: 'Respiratory/Skin', pro: 'Alergólogo',
-                perspective: 'Potencial alergénico alto por fragancias sintéticas y fijadores. Usar con precaución en pieles atópicas.'
+                strictness: 3,
+                focus: 'Sensibilidad Cutánea',
+                pro: 'Alergólogo / Dermatólogo',
+                perspective: 'Alto potencial alergénico por mezcla de compuestos aromáticos. Aplicar con precaución en piel atópica o reactiva.',
             },
             'makeup': {
-                strictness: 4, focus: 'Non-Comedogenic', pro: 'Dermatólogo',
-                perspective: 'Contacto prolongado. Asegurar que permite la transpiración y no obstruye poros.'
+                strictness: 4,
+                focus: 'No Comedogénico',
+                pro: 'Dermatólogo',
+                perspective: 'Contacto prolongado sobre poros. Asegurar fórmula biocompatible y desmaquillado completo al final del día.',
             },
             'body-wash': {
-                strictness: 3, focus: 'Hydro-Lipidic', pro: 'Dermatólogo',
-                perspective: 'Limpieza diaria. Buscar pH balanceado 5.5 para no alterar el manto ácido de la piel.'
+                strictness: 3,
+                focus: 'Manto Hidrolipídico',
+                pro: 'Dermatólogo',
+                perspective: 'Limpieza corporal diaria. Preferir limpiadores suaves con pH equilibrado que no resequen la barrera cutánea.',
             },
             'skincare-general': {
-                strictness: 4, focus: 'Dermal-Safety', pro: 'Dermatólogo',
-                perspective: 'Seguridad dermatológica general.'
+                strictness: 4,
+                focus: 'Seguridad Dermatológica',
+                pro: 'Dermatólogo',
+                perspective: 'Evaluación general de biocompatibilidad, conservantes y potencial irritante.',
             },
 
             // SUPLEMENTOS
             'protein': {
-                strictness: 3, focus: 'Muscle-Recovery', pro: 'Médico Deportivo',
-                perspective: 'Fuente de nitrógeno para reparación tisular. Verificar perfil de aminoácidos y pureza.'
+                strictness: 3,
+                focus: 'Recuperación Muscular',
+                pro: 'Nutricionista Deportivo',
+                perspective: 'Aporte concentrado de aminoácidos esenciales. Revisar pureza, contenido de lactosa y edulcorantes añadidos.',
             },
             'creatine': {
-                strictness: 2, focus: 'Performance', pro: 'Médico Deportivo',
-                perspective: 'El ergo-nutriente más estudiado. Seguro y efectivo para potencia y cognición.'
+                strictness: 2,
+                focus: 'Rendimiento Deportivo',
+                pro: 'Médico / Nutricionista Deportivo',
+                perspective: 'Ergogénico de referencia con amplio respaldo en fuerza, potencia y seguridad en personas sanas.',
             },
             'vitamin': {
-                strictness: 3, focus: 'Micronutrients', pro: 'Inmunólogo/Médico',
-                perspective: 'Coadyuvante metabólico. Verificar biodisponibilidad de las formas químicas (ej: citrato vs óxido).'
+                strictness: 3,
+                focus: 'Micronutrientes',
+                pro: 'Médico / Nutricionista',
+                perspective: 'Apoyo metabólico específico. Evaluar biodisponibilidad de la forma química y evitar megadosis innecesarias.',
             },
             'pre-workout': {
-                strictness: 4, focus: 'CNS-Stimulation', pro: 'Cardiólogo',
-                perspective: 'Estimulantes del sistema nervioso central. Vigilar tolerancia cardíaca y calidad del descanso.'
+                strictness: 4,
+                focus: 'Estimulación del SNC',
+                pro: 'Médico Deportivo / Cardiólogo',
+                perspective: 'Estimulantes del sistema nervioso central. Vigilar dosis total de cafeína, presión arterial y calidad del sueño.',
             },
             'supplement-general': {
-                strictness: 3, focus: 'Supplementation', pro: 'Nutricionista',
-                perspective: 'Apoyo nutricional específico.'
+                strictness: 3,
+                focus: 'Suplementación',
+                pro: 'Nutricionista',
+                perspective: 'Apoyo nutricional complementario; evaluar pureza y dosis efectiva.',
             },
 
             // OTROS
             'medicamento': {
-                strictness: 5, focus: 'Pharma-Safety', pro: 'Médico Tratante',
-                perspective: 'Fármaco activo. Seguir estrictamente la posología e indicaciones médicas.'
+                strictness: 5,
+                focus: 'Seguridad Farmacológica',
+                pro: 'Médico Tratante / Químico Farmacéutico',
+                perspective: 'Fármaco activo. Seguir estrictamente la posología, duración e indicaciones médicas oficiales.',
             },
             'general': {
-                strictness: 3, focus: 'General-Wellness', pro: 'Profesional de la Salud',
-                perspective: 'Análisis estándar de seguridad y composición.'
-            }
+                strictness: 3,
+                focus: 'Bienestar General',
+                pro: 'Profesional de la Salud',
+                perspective: 'Análisis estándar de seguridad, etiquetado y composición.',
+            },
         };
 
         return rules[subCategory] || rules['general'];
     }
 
-    async generateLLMAnalysis(product) {
+    /**
+     * Validates a response payload returned by an optional remote AI proxy (`EXPO_PUBLIC_AI_API_URL`).
+     */
+    validateCloudAnalysisSchema(data) {
+        if (!data || typeof data !== 'object') return false;
+        if (typeof data.title !== 'string' || !data.title.trim()) return false;
+        if (typeof data.focus !== 'string' || !data.focus.trim()) return false;
+        if (typeof data.humanExplanation !== 'string' || !data.humanExplanation.trim()) return false;
+        if (!Array.isArray(data.sections) || data.sections.length === 0) return false;
+        if (!data.sections.every((s) => s && typeof s.title === 'string' && typeof s.content === 'string')) {
+            return false;
+        }
+        if (!Array.isArray(data.facts)) return false;
+        if (!data.verdict || typeof data.verdict.label !== 'string' || typeof data.verdict.status !== 'string') {
+            return false;
+        }
+        if (
+            !data.professionalAdvice ||
+            typeof data.professionalAdvice.specialist !== 'string' ||
+            typeof data.professionalAdvice.message !== 'string'
+        ) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Calls optional external backend proxy if `EXPO_PUBLIC_AI_API_URL` is configured (12s timeout).
+     * Never uses client-side LLM API keys. Returns validated object or null on any failure.
+     */
+    async tryCloudAnalysis(product, userProfile, localSeals, localPersonalAlerts, verifiedData, alternatives, criticalIngredients) {
+        const apiUrl =
+            typeof process !== 'undefined' && process.env && typeof process.env.EXPO_PUBLIC_AI_API_URL === 'string'
+                ? process.env.EXPO_PUBLIC_AI_API_URL.trim()
+                : '';
+
+        if (!apiUrl || !/^https?:\/\//i.test(apiUrl)) {
+            return null;
+        }
+
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
+
+        try {
+            const response = await fetch(apiUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                },
+                body: JSON.stringify({ product, userProfile: userProfile || null }),
+                ...(controller ? { signal: controller.signal } : {}),
+            });
+
+            if (!response.ok) return null;
+
+            const payload = await response.json();
+            if (!this.validateCloudAnalysisSchema(payload)) return null;
+
+            return {
+                title: payload.title,
+                category: typeof payload.category === 'string' ? payload.category : (product.category || 'general'),
+                focus: payload.focus,
+                strictness: isFiniteNumber(payload.strictness) ? payload.strictness : 3,
+                sections: payload.sections.map((s) => ({
+                    title: s.title,
+                    icon: typeof s.icon === 'string' ? s.icon : 'info',
+                    type: typeof s.type === 'string' ? s.type : 'info',
+                    content: s.content,
+                })),
+                facts: payload.facts.filter((f) => f && typeof f.label === 'string' && typeof f.value === 'string'),
+                humanExplanation: payload.humanExplanation,
+                professionalAdvice: {
+                    specialist: payload.professionalAdvice.specialist,
+                    message: payload.professionalAdvice.message,
+                },
+                verdict: {
+                    label: payload.verdict.label,
+                    status: payload.verdict.status,
+                },
+                isVerified: typeof payload.isVerified === 'boolean' ? payload.isVerified : !!verifiedData,
+                alternatives: Array.isArray(payload.alternatives) ? payload.alternatives : alternatives,
+                criticalIngredients: Array.isArray(payload.criticalIngredients)
+                    ? payload.criticalIngredients
+                    : criticalIngredients,
+                seals: Array.isArray(payload.seals) ? payload.seals : localSeals,
+                personalAlerts: Array.isArray(payload.personalAlerts) ? payload.personalAlerts : localPersonalAlerts,
+                analysisSource: 'cloud_ai',
+                timestamp: typeof payload.timestamp === 'string' ? payload.timestamp : new Date().toISOString(),
+            };
+        } catch (err) {
+            if (typeof __DEV__ !== 'undefined' && __DEV__) {
+                console.warn('[AIService] Cloud AI proxy unavailable, falling back to local engine:', err?.message || err);
+            }
+            return null;
+        } finally {
+            if (timeoutId) clearTimeout(timeoutId);
+        }
+    }
+
+    /**
+     * Generates a comprehensive structured analysis (optional cloud backend proxy with 12s timeout,
+     * falling back cleanly to the deterministic SaludAppble local engine).
+     * @param {Object} product
+     * @param {Object | null} [userProfile=null]
+     * @returns {Promise<Object | null>}
+     */
+    async generateLLMAnalysis(product, userProfile = null) {
         if (!product) return null;
 
-        const ingredients = product.details?.ingredients || product.ingredients || []; // Fallback for diff structures
-        const name = (product.name || '').toLowerCase();
-        const category = product.category || 'general';
+        const ingredients = product.details?.ingredients || product.ingredients || [];
+        const category = this.resolveCategory(product);
         const brand = product.brand || '';
 
-        // --- STEP 1: CHECK VERIFICATION ---
-        const verifiedData = VerifiedService.checkVerification(brand, name);
-
-        // 1. Detectar Sub-Categoría
+        const verifiedData = VerifiedService.checkVerification(
+            brand,
+            product.name,
+            product.barcode || product.id
+        );
         const subCategory = this.detectSubCategory(product.name || '', category, ingredients);
-
-        // 2. Obtener Reglas
         const rules = this.getCategoryRules(subCategory);
         const { strictness, focus, perspective, pro } = rules;
 
-        // 3. Análisis de Procesamiento / Tóxicos
-        // Separamos las listas para evitar falsos positivos (ej: 'sal' en shampoo vs comida)
-        const foodBlacklist = [
-            'azúcar', 'sugar', 'jarabe', 'syrup', 'fructosa', 'fructose', 'goma', 'gum',
-            'maltodextrina', 'maltodextrin', 'colorante', 'dye', 'e1', 'e2', 'nitrito', 'nitrite',
-            'glutamato', 'msg', 'aspartamo', 'aspartame', 'sucralosa', 'sucralose', 'acesulfamo', 'acesulfame',
-            'aceite de palma', 'palm oil', 'grasas trans', 'trans fat', 'sodium', 'sodio',
-            'bha', 'bht', 'tbhq', 'dioxide', 'dióxido', 'titanium', 'titanio', 'e171', 'e133', 'e129', 'e102'
-        ];
-
-        const beautyBlacklist = [
-            'sulfato', 'sulfate', 'parabeno', 'paraben', 'silicona', 'silicone', 'dimethicone',
-            'petrolatum', 'parafina', 'paraffin', 'peg-', 'bht', 'bha', 'triclosan',
-            'formaldehido', 'formaldehyde', 'ftalato', 'phthalate', 'alcohol denat', 'benzyl alcohol',
-            'fragancia', 'fragrance', 'parfum'
-        ];
-
-        const targetList = (category === 'alimento' || category === 'bebida' || category === 'suplemento' || subCategory.includes('snack') || subCategory === 'soda')
-            ? foodBlacklist
-            : beautyBlacklist;
-
-        const processedItems = ingredients.filter(i =>
-            targetList.some(p => i.toLowerCase().includes(p))
+        const seals = this.computeChileanSeals(product, category);
+        const { personalAlerts } = this.evaluateUserProfile(
+            product,
+            category,
+            seals,
+            verifiedData,
+            userProfile
         );
 
-        const sections = [];
-        const facts = [];
+        const processedItems = this.findCriticalIngredients(product, category);
+        const hasIngredients = ingredients.length > 0;
+        const isClean = hasIngredients && processedItems.length === 0;
+        const isWorrying = processedItems.length > 1;
+        const hasHighPersonalAlert = personalAlerts.some((a) => a.severity === 'high');
 
-        // Section: Processing / Purity (Updated Logic)
-        const isClean = processedItems.length === 0;
-        const isWorrying = processedItems.length > 1; // Más estricto: > 1 ya es alerta
-
-        let purityTitle = 'Pureza de Fórmula';
-        if (category === 'alimento') purityTitle = 'Nivel de Procesamiento';
-
-        // --- OVERRIDE FOR VERIFIED PRODUCTS ---
-        if (verifiedData) {
-            sections.push({
-                title: VerifiedService.getVerifiedMessage(verifiedData).title,
-                icon: 'shield', // Use 'shield' instead of 'shield-check' if check-circle is not available, or ensure valid icon name
-                type: 'success',
-                content: VerifiedService.getVerifiedMessage(verifiedData).message
-            });
-        }
-
-        sections.push({
-            title: purityTitle,
-            icon: isClean ? 'check-circle' : 'alert-triangle', // Icono cambia si hay tóxicos
-            type: strictness >= 4 && isWorrying && !verifiedData ? 'bad' : (isClean ? 'success' : 'warning'), // Added 'bad'type handling in UI if needed, or stick to warning
-            content: isClean
-                ? 'Fórmula limpia sin los aditivos/tóxicos más comunes monitoreados.'
-                : `Detectados ${processedItems.length} componente${processedItems.length > 1 ? 's' : ''} de atención: ${processedItems.slice(0, 3).map(i => i.split(' ')[0]).join(', ')}... ${strictness >= 4 ? 'No cumple con los estándares de ' + focus + '.' : 'Aceptable bajo uso moderado.'}`
-        });
-
-        // Section: Perspective (Logic remains similar but influenced by purity)
-        sections.push({
-            title: `Análisis: ${focus.replace(/-/g, ' ')}`,
-            icon: 'activity',
-            type: 'info',
-            content: perspective
-        });
-
-        // Facts Generation
-        if (verifiedData) facts.push({ label: 'SaludApp Verified', value: 'SÍ' });
-        if (isClean) facts.push({ label: 'Clean Label', value: 'Sí' });
-        else facts.push({ label: 'Aditivos Críticos', value: `${processedItems.length} Detectados` });
-
-        if (strictness >= 5) facts.push({ label: 'Exigencia', value: 'Máxima' });
-
-        facts.push({ label: 'Categoría', value: subCategory.toUpperCase() });
-
-        // Verdict Logic Update
-        // Verdict Logic Update
         const isBeautyToxic = (category === 'higiene' || category === 'cosmetico') && processedItems.length > 0;
-
-        // For highly processed foods (strictness >= 4), tolerance is very low (> 1 item is bad).
-        // For general foods, allow a bit more but cap at 3.
-        const isFoodHeavilyProcessed = (category === 'alimento' || category === 'bebida') &&
-            ((strictness >= 4 && processedItems.length > 1) || processedItems.length > 3);
+        const isFoodHeavilyProcessed =
+            (category === 'alimento' || category === 'bebida') &&
+            ((strictness >= 4 && processedItems.length > 1) ||
+                processedItems.length > 3 ||
+                seals.length >= 3 ||
+                product.novaGroup === 4);
 
         const isBad = !verifiedData && (isBeautyToxic || isFoodHeavilyProcessed);
 
-        // --- GET ALTERNATIVES IF BAD ---
         let alternatives = [];
-        if (isBad || (processedItems.length > 0 && !verifiedData)) {
+        if (isBad || (!verifiedData && (processedItems.length > 0 || seals.length >= 2))) {
             alternatives = VerifiedService.getAlternatives(category, subCategory);
         }
 
-        // --- GENERATE HUMAN EXPLANATION ---
-        let humanExplanation = "";
+        // Try optional external AI backend proxy first (if EXPO_PUBLIC_AI_API_URL is configured)
+        const cloudResult = await this.tryCloudAnalysis(
+            product,
+            userProfile,
+            seals,
+            personalAlerts,
+            verifiedData,
+            alternatives,
+            processedItems
+        );
+        if (cloudResult) {
+            return cloudResult;
+        }
+
+        // Deterministic Local Engine
+        const sections = [];
+        const facts = [];
+
         if (verifiedData) {
-            humanExplanation = "Este producto está verificado por SaludApp. Es una excelente opción porque cumple con nuestros estándares de transparencia y seguridad. No contiene ingredientes que consideremos de riesgo para esta categoría.";
-        } else if (isBad) {
-            const badIngredients = processedItems.slice(0, 3).map(i => i.split(' ')[0]).join(', ');
-            humanExplanation = `No recomendamos este producto porque detectamos ingredientes procesados o aditivos que pueden ser perjudiciales en exceso, como ${badIngredients}. Existen alternativas más limpias y seguras.`;
-        } else if (isClean) {
-            humanExplanation = "Recomendamos este producto. Su fórmula es limpia y no contiene los aditivos más comunes que solemos evitar. Es una opción segura para el uso diario.";
+            const verifiedMsg = VerifiedService.getVerifiedMessage(verifiedData);
+            sections.push({
+                title: verifiedMsg.title,
+                icon: 'shield',
+                type: 'success',
+                content: verifiedMsg.message,
+            });
+        }
+
+        if (personalAlerts.length > 0) {
+            const alertSummary = personalAlerts
+                .slice(0, 3)
+                .map((a) => `${a.title}: ${a.detail}`)
+                .join(' ');
+            sections.push({
+                title: 'Alertas para tu Perfil de Salud',
+                icon: 'alert-triangle',
+                type: hasHighPersonalAlert ? 'bad' : 'warning',
+                content: alertSummary,
+            });
+        }
+
+        if (seals.length > 0) {
+            sections.push({
+                title: 'Sellos MINSAL (Ley 20.606)',
+                icon: 'alert-circle',
+                type: seals.length >= 2 ? 'bad' : 'warning',
+                content: `Según los umbrales chilenos por 100 ${category === 'bebida' ? 'ml' : 'g'}, este producto corresponde a: ${seals.map((s) => s.label).join(' · ')}.`,
+            });
+        }
+
+        const purityTitle = category === 'alimento' || category === 'bebida' ? 'Nivel de Procesamiento' : 'Pureza de Fórmula';
+        const previewCritical = processedItems
+            .slice(0, 3)
+            .map((item) => (item.length > 32 ? `${item.slice(0, 30)}…` : item))
+            .join(', ');
+
+        sections.push({
+            title: purityTitle,
+            icon: isClean ? 'check-circle' : hasIngredients ? 'alert-triangle' : 'info',
+            type: !hasIngredients
+                ? 'info'
+                : strictness >= 4 && isWorrying && !verifiedData
+                    ? 'bad'
+                    : isClean
+                        ? 'success'
+                        : 'warning',
+            content: !hasIngredients
+                ? 'No se encontró la lista completa de ingredientes en la fuente pública. Revisa la etiqueta del envase para verificar aditivos.'
+                : isClean
+                    ? 'Fórmula limpia sin los aditivos, conservantes o irritantes críticos monitoreados por SaludAppble.'
+                    : `Detectados ${processedItems.length} componente${processedItems.length > 1 ? 's' : ''} de atención: ${previewCritical}. ${
+                        strictness >= 4
+                            ? `No cumple el estándar estricto de ${focus}.`
+                            : 'Aceptable solo bajo uso moderado.'
+                    }`,
+        });
+
+        sections.push({
+            title: `Análisis: ${focus}`,
+            icon: 'activity',
+            type: 'info',
+            content: perspective,
+        });
+
+        // Facts Table (preserving exact interactive keys expected by AIAnalysisTab)
+        if (verifiedData) {
+            facts.push({ label: 'SaludAppble Verified', value: 'SÍ' });
+        }
+        if (isClean) {
+            facts.push({ label: 'Clean Label', value: 'Sí' });
+        } else if (hasIngredients) {
+            facts.push({ label: 'Aditivos Críticos', value: `${processedItems.length} Detectados` });
         } else {
-            humanExplanation = "Este producto es aceptable. Contiene algunos ingredientes procesados, pero en cantidades que consideramos seguras para un uso moderado. No es la opción más pura, pero cumple su función.";
+            facts.push({ label: 'Ingredientes', value: 'No declarados' });
+        }
+
+        if (category === 'alimento' || category === 'bebida') {
+            facts.push({
+                label: 'Sellos MINSAL',
+                value: seals.length > 0 ? `${seals.length} Sello${seals.length > 1 ? 's' : ''}` : 'Sin sellos',
+            });
+        }
+        if (personalAlerts.length > 0) {
+            facts.push({
+                label: 'Alertas de Perfil',
+                value: `${personalAlerts.length} Activa${personalAlerts.length > 1 ? 's' : ''}`,
+            });
+        }
+        if (strictness >= 5) {
+            facts.push({ label: 'Exigencia', value: 'Máxima' });
+        }
+        facts.push({ label: 'Categoría', value: subCategory.toUpperCase() });
+
+        // Human Explanation
+        let humanExplanation;
+        if (verifiedData) {
+            humanExplanation =
+                'Este producto cuenta con el respaldo SaludAppble Verified por cumplir altos estándares de transparencia y composición limpia.';
+            if (personalAlerts.length > 0) {
+                humanExplanation += ` Sin embargo, revisa las ${personalAlerts.length} alerta${personalAlerts.length > 1 ? 's' : ''} activas para tu perfil de salud personal antes de elegirlo.`;
+            }
+        } else if (isBad) {
+            humanExplanation = `Recomendamos precaución con este producto debido a ${
+                processedItems.length > 0
+                    ? `componentes de atención como ${previewCritical}`
+                    : 'su alta concentración de nutrientes críticos'
+            }${seals.length > 0 ? ` y ${seals.length} sello${seals.length > 1 ? 's' : ''} MINSAL` : ''}. Puedes explorar alternativas más limpias abajo.`;
+        } else if (isClean && seals.length === 0) {
+            humanExplanation =
+                'Buena elección. Su composición es limpia y no presenta los aditivos ni irritantes críticos que solemos evitar. Es una opción confiable para uso habitual.';
+        } else if (!hasIngredients) {
+            humanExplanation =
+                'La fuente pública no entrega la lista completa de ingredientes de este producto. Recomendamos verificar directamente la etiqueta física antes de consumirlo o aplicarlo.';
+        } else {
+            humanExplanation =
+                'Este producto es aceptable para uso moderado. Presenta algunos componentes procesados o nutrientes a vigilar, pero sin indicadores extremos de riesgo para la población general.';
+        }
+
+        if (!verifiedData && personalAlerts.length > 0) {
+            humanExplanation += ` Importante para tu perfil: ${personalAlerts[0].title}.`;
         }
 
         return {
@@ -602,155 +2249,234 @@ class AIService {
             humanExplanation,
             professionalAdvice: {
                 specialist: pro,
-                message: `Este diagnóstico se basa en la categoría '${subCategory}'. Consulta con un ${pro} para una evaluación personalizada.`
+                message: `Diagnóstico orientativo de SaludAppble para la categoría '${subCategory}'. Consulta con un ${pro} para una evaluación clínica personalizada.`,
             },
             verdict: {
-                label: verifiedData ? 'VERIFICADO' : (isBad ? 'REVISIÓN RECOMENDADA' : 'ACEPTABLE'),
-                status: verifiedData ? 'verified' : (isBad ? 'bad' : 'regular')
+                label: verifiedData
+                    ? 'VERIFICADO'
+                    : isBad
+                        ? 'REVISIÓN RECOMENDADA'
+                        : isClean && seals.length === 0 && !hasHighPersonalAlert
+                            ? 'RECOMENDADO'
+                            : 'ACEPTABLE',
+                status: verifiedData ? 'verified' : isBad ? 'bad' : 'regular',
             },
             isVerified: !!verifiedData,
-            alternatives: alternatives,
-            criticalIngredients: processedItems, // Expose the raw list
-            timestamp: new Date().toISOString()
+            alternatives,
+            criticalIngredients: processedItems,
+            seals,
+            personalAlerts,
+            analysisSource: 'local_engine',
+            timestamp: new Date().toISOString(),
         };
     }
 
     /**
-     * Determines the safety status of a single ingredient
-     * @param {string} ingredientName 
-     * @param {string} category 
-     * @returns {string} 'good' | 'bad' | 'neutral'
+     * Determines the safety status of a single ingredient using the same exception-aware rules.
+     * @param {string} ingredientName
+     * @param {string} category
+     * @returns {'good' | 'bad' | 'neutral'}
      */
     getIngredientStatus(ingredientName, category) {
-        if (!ingredientName) return 'neutral';
-        const name = ingredientName.toLowerCase();
+        if (!ingredientName || typeof ingredientName !== 'string') return 'neutral';
+        const norm = normalizeText(ingredientName);
+        if (!norm) return 'neutral';
 
-        // 1. Check Toxic/Processed Blacklists (Priority: Bad)
-        const foodBlacklist = [
-            'azúcar', 'sugar', 'jarabe', 'syrup', 'fructosa', 'fructose', 'goma', 'gum',
-            'maltodextrina', 'maltodextrin', 'colorante', 'dye', 'e1', 'e2', 'nitrito', 'nitrite',
-            'glutamato', 'msg', 'aspartamo', 'aspartame', 'sucralosa', 'sucralose', 'acesulfamo', 'acesulfame',
-            'aceite de palma', 'palm oil', 'grasas trans', 'trans fat', 'sodium', 'sodio'
-        ];
+        const isFoodLike = category === 'alimento' || category === 'bebida' || category === 'suplemento';
 
-        const beautyBlacklist = [
-            'sulfato', 'sulfate', 'parabeno', 'paraben', 'silicona', 'silicone', 'dimethicone',
-            'petrolatum', 'parafina', 'paraffin', 'peg-', 'bht', 'bha', 'triclosan',
-            'formaldehido', 'formaldehyde', 'ftalato', 'phthalate', 'alcohol denat', 'benzyl alcohol',
-            'fragancia', 'fragrance', 'parfum', 'aluminum', 'aluminio', 'talc', 'talco'
-        ];
+        if (isFoodLike) {
+            if (isConcerningFoodIngredient(ingredientName)) return 'bad';
+            if (isBeneficialFoodIngredient(ingredientName)) return 'good';
+            return 'neutral';
+        }
 
-        const isFood = (category === 'alimento' || category === 'bebida' || category === 'suplemento');
-        const blacklist = isFood ? foodBlacklist : beautyBlacklist;
+        // Cosmetics / hygiene / general topical
+        // Benign exceptions checked explicitly before any risk checks
+        if (isFattyAlcohol(norm)) return 'good';
+        if (isBenignCosmeticSodium(norm)) {
+            if (
+                hasWordMatch(norm, 'sodium hyaluronate') ||
+                hasWordMatch(norm, 'hialuronato de sodio') ||
+                hasWordMatch(norm, 'sodium pca')
+            ) {
+                return 'good';
+            }
+            return 'neutral';
+        }
 
-        if (blacklist.some(bad => name.includes(bad))) return 'bad';
-
-        // 2. Check Positive Database (Priority: Good)
-        const goodFood = ['avena', 'quinoa', 'chia', 'almendra', 'proteina', 'protein', 'fruta', 'fibra', 'stevia', 'eritritol', 'agua', 'water', 'cocoa', 'cacao'];
-        const goodBeauty = ['aloe', 'hialuronico', 'hyaluronic', 'glicerina', 'glycerin', 'pantenol', 'panthenol', 'niacinamida', 'ceramida', 'zinc', 'karite', 'shea', 'jojoba'];
-
-        const goodList = isFood ? goodFood : goodBeauty;
-
-        if (goodList.some(good => name.includes(good))) return 'good';
+        if (isConcerningCosmeticIngredient(ingredientName)) return 'bad';
+        if (isBeneficialCosmeticIngredient(ingredientName)) return 'good';
 
         return 'neutral';
     }
+
     /**
-     * AI-Powered Wiki Term Predictor
-     * Uses NLP patterns to resolve complex cosmetic/chemical names to their most likely Wikipedia handle.
+     * Resolves cosmetic, food, and supplement ingredient names to accurate Spanish Wikipedia titles.
+     * Deduplicated keys, typo-fixed, longest-match-first.
      */
     async predictWikiTerm(rawName) {
-        if (!rawName) return null;
-        const normalized = rawName.toLowerCase().trim();
+        if (!rawName || typeof rawName !== 'string') return null;
+        const normalized = normalizeText(rawName);
+        if (!normalized) return null;
 
-        // 1. Core Pattern Matching (Simulating NLP Intent Classification)
         const knowledgeMap = {
-            // Emulsifiers / Surfactants
-            'steareth': 'Polietilenglicol', // Generalized intent
-            'peg-': 'Polietilenglicol',
-            'cetearyl': 'Alcohol_ceitoestearílico',
-            'laureth': 'Lauril_sulfato_de_sodio', // Approximation for common surfactant search
-            'sulfate': 'Sulfato',
+            // Specific multi-word compounds first (longest-match sorting guarantees precedence)
+            'sodium hyaluronate': 'Ácido_hialurónico',
+            'hialuronato de sodio': 'Ácido_hialurónico',
+            'hyaluronic acid': 'Ácido_hialurónico',
+            'acido hialuronico': 'Ácido_hialurónico',
+            'sodium lauryl sulfate': 'Lauril_sulfato_de_sodio',
+            'lauril sulfato de sodio': 'Lauril_sulfato_de_sodio',
+            'sodium laureth sulfate': 'Laureth_sulfato_de_sodio',
+            'laureth sulfato de sodio': 'Laureth_sulfato_de_sodio',
+            'cocamidopropyl betaine': 'Cocamidopropil_betaína',
+            'cetearyl alcohol': 'Alcohol_cetoestearílico',
+            'alcohol cetoestearilico': 'Alcohol_cetoestearílico',
+            'cetyl alcohol': 'Alcohol_cetílico',
+            'alcohol cetilico': 'Alcohol_cetílico',
+            'stearyl alcohol': 'Alcohol_estearílico',
+            'alcohol estearilico': 'Alcohol_estearílico',
+            'benzyl alcohol': 'Alcohol_bencílico',
+            'benzyl salicylate': 'Salicilato_de_bencilo',
+            'alcohol denat': 'Etanol',
+            'butyrospermum parkii': 'Manteca_de_karité',
+            'shea butter': 'Manteca_de_karité',
+            'manteca de karite': 'Manteca_de_karité',
+            'simmondsia chinensis': 'Simmondsia_chinensis',
+            'cocos nucifera': 'Aceite_de_coco',
+            'aceite de coco': 'Aceite_de_coco',
+            'aceite de oliva': 'Aceite_de_oliva',
+            'olive oil': 'Aceite_de_oliva',
+            'aceite de palma': 'Aceite_de_palma',
+            'palm oil': 'Aceite_de_palma',
+            'aceite de aguacate': 'Aceite_de_aguacate',
+            'avocado oil': 'Aceite_de_aguacate',
+            'sodium chloride': 'Cloruro_de_sodio',
+            'cloruro de sodio': 'Cloruro_de_sodio',
+            'sodium bicarbonate': 'Bicarbonato_de_sodio',
+            'bicarbonato de sodio': 'Bicarbonato_de_sodio',
+            'sodium fluoride': 'Fluoruro_de_sodio',
+            'fluoruro de sodio': 'Fluoruro_de_sodio',
+            'sodium benzoate': 'Benzoato_de_sodio',
+            'benzoato de sodio': 'Benzoato_de_sodio',
+            'potassium sorbate': 'Sorbato_de_potasio',
+            'sorbato de potasio': 'Sorbato_de_potasio',
+            'sodium nitrite': 'Nitrito_de_sodio',
+            'nitrito de sodio': 'Nitrito_de_sodio',
+            'monosodium glutamate': 'Glutamato_monosódico',
+            'glutamato monosodico': 'Glutamato_monosódico',
+            'zinc oxide': 'Óxido_de_zinc',
+            'oxido de zinc': 'Óxido_de_zinc',
+            'titanium dioxide': 'Dióxido_de_titanio',
+            'dioxido de titanio': 'Dióxido_de_titanio',
+            'magnesium sulfate': 'Sulfato_de_magnesio',
+            'magnesium hydroxide': 'Hidróxido_de_magnesio',
+            'aluminum chlorohydrate': 'Clorhidrato_de_aluminio',
+            'citric acid': 'Ácido_cítrico',
+            'acido citrico': 'Ácido_cítrico',
+            'glycolic acid': 'Ácido_glicólico',
+            'acido glicolico': 'Ácido_glicólico',
+            'lactic acid': 'Ácido_láctico',
+            'acido lactico': 'Ácido_láctico',
+            'salicylic acid': 'Ácido_salicílico',
+            'acido salicilico': 'Ácido_salicílico',
+            'ascorbic acid': 'Ácido_ascórbico',
+            'acido ascorbico': 'Ácido_ascórbico',
+            'stearic acid': 'Ácido_esteárico',
+            'palmitic acid': 'Ácido_palmítico',
+            'azelaic acid': 'Ácido_azelaico',
+            'acido azelaico': 'Ácido_azelaico',
+            'phosphoric acid': 'Ácido_fosfórico',
+            'acido fosforico': 'Ácido_fosfórico',
+            'folic acid': 'Ácido_fólico',
+            'acido folico': 'Ácido_fólico',
+            'propylene glycol': 'Propilenglicol',
+            'butylene glycol': 'Butilenglicol',
+            'xanthan gum': 'Goma_xantana',
+            'goma xantana': 'Goma_xantana',
+            'centella asiatica': 'Centella_asiatica',
+            'aloe barbadensis': 'Aloe_vera',
+            'aloe vera': 'Aloe_vera',
+            'tea tree': 'Melaleuca_alternifolia',
+            'cera alba': 'Cera_de_abeja',
+            'beeswax': 'Cera_de_abeja',
+            'whey protein': 'Proteína_de_suero_de_leche',
+            'proteina de suero': 'Proteína_de_suero_de_leche',
+            'creatina monohidrato': 'Creatina',
+            'creatine monohydrate': 'Creatina',
+            'beta-alanina': 'Beta-alanina',
+            'beta alanine': 'Beta-alanina',
+            'coenzima q10': 'Coenzima_Q10',
+            'vitamina b12': 'Vitamina_B12',
+            'vitamin b12': 'Vitamina_B12',
+            'vitamina d': 'Vitamina_D',
+            'vitamin d': 'Vitamina_D',
+            'vitamina c': 'Vitamina_C',
+            'vitamin c': 'Vitamina_C',
+            'omega 3': 'Ácido_graso_omega_3',
+            'omega-3': 'Ácido_graso_omega_3',
+            'jarabe de maiz': 'Jarabe_de_maíz_de_alta_fructosa',
+            'high fructose corn syrup': 'Jarabe_de_maíz_de_alta_fructosa',
 
-            // Common Chemicals
+            // Single-word cosmetic, food & supplement terms (deduplicated)
+            'cetearyl': 'Alcohol_cetoestearílico',
+            'steareth': 'Polietilenglicol',
+            'peg-': 'Polietilenglicol',
+            'laureth': 'Laureth_sulfato_de_sodio',
+            'sulfate': 'Sulfato',
             'glycerin': 'Glicerol',
+            'glicerina': 'Glicerol',
             'aqua': 'Agua',
             'water': 'Agua',
             'parfum': 'Perfume',
             'fragrance': 'Perfume',
-            'alcohol denat': 'Etanol',
-            'alcohol': 'Etanol',
             'dimethicone': 'Dimeticona',
+            'petrolatum': 'Vaselina',
             'niacinamide': 'Nicotinamida',
+            'niacinamida': 'Nicotinamida',
             'panthenol': 'Pantenol',
-            'salicylic': 'Ácido_salicílico',
-            'hyaluronic': 'Ácido_hialurónico',
+            'pantenol': 'Pantenol',
             'retinol': 'Retinol',
+            'bakuchiol': 'Bakuchiol',
             'tocopherol': 'Tocoferol',
-            'citric': 'Ácido_cítrico',
-            'benzoate': 'Benzoato_de_sodio',
+            'tocoferol': 'Tocoferol',
             'phenoxyethanol': 'Fenoxietanol',
+            'paraben': 'Parabeno',
+            'parabeno': 'Parabeno',
+            'triclosan': 'Triclosán',
+            'oxybenzone': 'Oxibenzona',
+            'oxibenzona': 'Oxibenzona',
+            'avobenzone': 'Avobenzona',
+            'avobenzona': 'Avobenzona',
             'kaolin': 'Caolinita',
-            'zinc': 'Óxido_de_zinc',
-            'titanium': 'Dióxido_de_titanio',
             'mica': 'Mica',
             'caffeine': 'Cafeína',
+            'cafeina': 'Cafeína',
             'urea': 'Urea',
-            'aloe': 'Aloe_vera',
-            'disteardimonium': 'Hectorita',
             'hectorite': 'Hectorita',
-
-            // Acids
-            'citric acid': 'Ácido_cítrico',
-            'glycolic acid': 'Ácido_glicólico',
-            'lactic acid': 'Ácido_láctico',
-            'salicylic acid': 'Ácido_salicílico',
-            'hyaluronic acid': 'Ácido_hialurónico',
-            'ascorbic acid': 'Ácido_ascórbico',
-            'stearic acid': 'Ácido_esteárico',
-            'palmitic acid': 'Ácido_palmítico',
-
-            // Vitamins & Derivatives
-            'niacinamide': 'Nicotinamida',
-            'retinol': 'Retinol',
-            'tocopherol': 'Tocoferol',
-            'panthenol': 'Pantenol',
+            'disteardimonium': 'Hectorita',
             'biotin': 'Biotina',
             'ascorbyl': 'Vitamina_C',
-
-            // Oils & Butters
-            'butyrospermum parkii': 'Manteca_de_karité',
-            'shea butter': 'Manteca_de_karité',
-            'simmondsia chinensis': 'Jojoba',
-            'jojoba': 'Jojoba',
-            'cocos nucifera': 'Aceite_de_coco',
-            'coconut': 'Aceite_de_coco',
+            'jojoba': 'Simmondsia_chinensis',
             'argan': 'Argania_spinosa',
-            'tea tree': 'Melaleuca_alternifolia',
-
-            // Minerals & Salts
-            'sodium chloride': 'Cloruro_de_sodio',
-            'sodium fluoride': 'Fluoruro_de_sodio',
-            'zinc oxide': 'Óxido_de_zinc',
-            'titanium dioxide': 'Dióxido_de_titanio',
-            'magnesium sulfate': 'Sulfato_de_magnesio',
-            'aluminum chlorohydrate': 'Clorhidrato_de_aluminio',
-
-            // Common Compounds
-            'glycerin': 'Glicerol',
-            'propylene glycol': 'Propilenglicol',
-            'butylene glycol': 'Butilenglicol',
+            'squalane': 'Escualano',
+            'escualano': 'Escualano',
             'sorbitol': 'Sorbitol',
             'xylitol': 'Xilitol',
+            'xilitol': 'Xilitol',
+            'erythritol': 'Eritritol',
+            'eritritol': 'Eritritol',
             'allantoin': 'Alantoína',
+            'alantoina': 'Alantoína',
             'bisabolol': 'Bisabolol',
             'ceramide': 'Ceramida',
+            'ceramida': 'Ceramida',
             'cholesterol': 'Colesterol',
             'collagen': 'Colágeno',
+            'colageno': 'Colágeno',
             'elastin': 'Elastina',
             'keratin': 'Queratina',
-
-            // Fragrance Allergens (Crucial for avoiding geography/people matches)
+            'lanolin': 'Lanolina',
             'coumarin': 'Cumarina',
             'limonene': 'Limoneno',
             'linalool': 'Linalool',
@@ -759,25 +2485,80 @@ class AIService {
             'farnesol': 'Farnesol',
             'eugenol': 'Eugenol',
             'isoeugenol': 'Isoeugenol',
-            'benzyl alcohol': 'Alcohol_bencílico',
-            'benzyl salicylate': 'Salicilato_de_bencilo',
-
-            // Common Partial Matches / Abbreviations
-            'hexyl': 'Hexil_cinamal', // Most common cosmetic context for "Hexyl"
-            'cinnamal': 'Cinamal',
-            'citral': 'Citral'
+            'cinnamal': 'Cinamaldehído',
+            'citral': 'Citral',
+            'hexyl': 'Hexil_cinamal',
+            'sacarosa': 'Sacarosa',
+            'sucrose': 'Sacarosa',
+            'azucar': 'Sacarosa',
+            'fructosa': 'Fructosa',
+            'fructose': 'Fructosa',
+            'maltodextrina': 'Maltodextrina',
+            'maltodextrin': 'Maltodextrina',
+            'aspartamo': 'Aspartamo',
+            'aspartame': 'Aspartamo',
+            'sucralosa': 'Sucralosa',
+            'sucralose': 'Sucralosa',
+            'acesulfamo': 'Acesulfamo_de_potasio',
+            'acesulfame': 'Acesulfamo_de_potasio',
+            'stevia': 'Stevia_rebaudiana',
+            'tartrazina': 'Tartrazina',
+            'e102': 'Tartrazina',
+            'e621': 'Glutamato_monosódico',
+            'e250': 'Nitrito_de_sodio',
+            'e211': 'Benzoato_de_sodio',
+            'e120': 'Ácido_carmínico',
+            'carmin': 'Ácido_carmínico',
+            'carragenina': 'Carragenina',
+            'carrageenan': 'Carragenina',
+            'lecitina': 'Lecitina',
+            'lecithin': 'Lecitina',
+            'avena': 'Avena_sativa',
+            'quinoa': 'Chenopodium_quinoa',
+            'chia': 'Salvia_hispanica',
+            'cacao': 'Theobroma_cacao',
+            'lactosa': 'Lactosa',
+            'lactose': 'Lactosa',
+            'gluten': 'Gluten',
+            'caseina': 'Caseína',
+            'casein': 'Caseína',
+            'creatina': 'Creatina',
+            'creatine': 'Creatina',
+            'taurina': 'Taurina',
+            'taurine': 'Taurina',
+            'glutamina': 'Glutamina',
+            'glutamine': 'Glutamina',
+            'carnitina': 'Carnitina',
+            'carnitine': 'Carnitina',
+            'magnesio': 'Magnesio',
+            'magnesium': 'Magnesio',
+            'ashwagandha': 'Withania_somnifera',
+            'melatonina': 'Melatonina',
+            'melatonin': 'Melatonina',
+            'ubiquinone': 'Coenzima_Q10',
+            'bht': 'Butilhidroxitolueno',
+            'bha': 'Butilhidroxianisol',
+            'zinc': 'Zinc',
+            'aloe': 'Aloe_vera',
+            'ethanol': 'Etanol',
+            'etanol': 'Etanol',
         };
 
-        // 2. Intent Check: Does valid key exist in raw string?
-        for (const [key, value] of Object.entries(knowledgeMap)) {
-            if (normalized.includes(key)) {
+        // Check longest keys first so specific compounds override generic ones
+        const sortedEntries = Object.entries(knowledgeMap).sort((a, b) => b[0].length - a[0].length);
+
+        for (const [key, value] of sortedEntries) {
+            if (key.endsWith('-')) {
+                if (normalized.includes(key)) return value;
+            } else if (key.length <= 4) {
+                if (hasWordMatch(normalized, key)) return value;
+            } else if (hasWordMatch(normalized, key) || normalized.includes(key)) {
                 return value;
             }
         }
 
-        // 3. Fallback: Heuristic capitalization for direct matches
-        // E.g., "Maltodextrina" -> "Maltodextrina"
-        return rawName.charAt(0).toUpperCase() + rawName.slice(1).toLowerCase();
+        const trimmed = rawName.trim();
+        return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
     }
 }
 

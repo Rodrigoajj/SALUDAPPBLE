@@ -1,23 +1,23 @@
-import React, { useEffect } from 'react';
-import { View, Text } from 'react-native';
+import React from 'react';
 import { NavigationContainer } from '@react-navigation/native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import MainNavigator from './src/navigation/MainNavigator';
 import { StatusBar } from 'expo-status-bar';
-import RevenueCatService from './src/services/RevenueCatService';
 
-export default function App() {
-  useEffect(() => {
-    // Inicializar sistema de pagos (RevenueCat)
-    RevenueCatService.configure();
-  }, []);
+import ErrorBoundary from './src/components/ErrorBoundary';
+import { AppProvider } from './src/context/AppContext';
+import MainNavigator from './src/navigation/MainNavigator';
 
+export default function App(): React.ReactElement {
   return (
-    <SafeAreaProvider>
-      <NavigationContainer>
-        <StatusBar style="auto" />
-        <MainNavigator />
-      </NavigationContainer>
-    </SafeAreaProvider>
+    <ErrorBoundary>
+      <SafeAreaProvider>
+        <AppProvider>
+          <NavigationContainer>
+            <StatusBar style="dark" />
+            <MainNavigator />
+          </NavigationContainer>
+        </AppProvider>
+      </SafeAreaProvider>
+    </ErrorBoundary>
   );
 }
