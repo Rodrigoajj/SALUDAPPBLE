@@ -16,6 +16,7 @@ import { useApp } from '../context/AppContext';
 import { PROFILE_OPTIONS } from '../services/ProfileService';
 import ProductService from '../services/ProductService';
 import VerifiedService from '../services/VerifiedService';
+import { getDailyInsight } from '../services/DailyInsightService';
 import ProductArtwork from '../components/ProductArtwork';
 import { useResponsive, PressableScale, SkeletonBox } from '../utils/responsive';
 
@@ -47,8 +48,62 @@ const getCategoryMeta = (category) => {
   return { label: 'Producto', icon: 'box' };
 };
 
+const getInsightAccent = (safety) => {
+  if (safety === 'good') {
+    return {
+      bar: colors.status.success,
+      badgeBg: colors.status.successBg,
+      badgeText: colors.primaryDark,
+    };
+  }
+  if (safety === 'bad') {
+    return {
+      bar: colors.status.error,
+      badgeBg: colors.status.errorBg,
+      badgeText: colors.status.error,
+    };
+  }
+  return {
+    bar: colors.status.warning,
+    badgeBg: colors.status.warningBg,
+    badgeText: colors.status.warning,
+  };
+};
+
+const getHouseScoreTone = (score) => {
+  if (typeof score !== 'number' || !Number.isFinite(score)) {
+    return {
+      iconColor: colors.primaryDark,
+      iconBg: colors.primarySoft,
+    };
+  }
+  if (score >= 72) {
+    return {
+      iconColor: colors.status.success,
+      iconBg: colors.status.successBg,
+    };
+  }
+  if (score >= 45) {
+    return {
+      iconColor: colors.status.warning,
+      iconBg: colors.status.warningBg,
+    };
+  }
+  return {
+    iconColor: colors.status.error,
+    iconBg: colors.status.errorBg,
+  };
+};
+
 const SearchScreen = ({ navigation }) => {
-  const { userProfile, isPremium } = useApp();
+  const {
+    isPremium,
+    userProfile,
+    pantry = [],
+    habitStats = null,
+    isInShoppingList,
+    addToShoppingList,
+  } = useApp();
   const {
     width,
     isCompact,
@@ -67,6 +122,7 @@ const SearchScreen = ({ navigation }) => {
   const [error, setError] = useState(null);
   const [isNetworkError, setIsNetworkError] = useState(false);
   const [recentSearches, setRecentSearches] = useState([]);
+  const [recentHistory, setRecentHistory] = useState([]);
 
   const requestIdRef = useRef(0);
   const debounceTimerRef = useRef(null);
@@ -81,11 +137,35 @@ const SearchScreen = ({ navigation }) => {
     }
   }, []);
 
+  const loadRecentHistory = useCallback(async () => {
+    try {
+      const list = await ProductService.getHistory();
+      setRecentHistory(Array.isArray(list) ? list : []);
+    } catch (e) {
+      setRecentHistory([]);
+    }
+  }, []);
+
   useFocusEffect(
     useCallback(() => {
       loadRecentSearches();
-    }, [loadRecentSearches])
+      loadRecentHistory();
+    }, [loadRecentSearches, loadRecentHistory])
   );
+
+  const safePantry = useMemo(() => (Array.isArray(pantry) ? pantry : []), [pantry]);
+
+  const dailyInsight = useMemo(() => {
+    try {
+      return getDailyInsight({
+        pantry: safePantry,
+        history: recentHistory,
+        userProfile,
+      });
+    } catch (e) {
+      return null;
+    }
+  }, [safePantry, recentHistory, userProfile]);
 
   const verifiedProducts = useMemo(() => {
     const all = VerifiedService.getAllVerified() || [];
@@ -109,6 +189,38 @@ const SearchScreen = ({ navigation }) => {
   }, [userProfile]);
 
   const profilePillText = activeProfileCount > 0 ? `Perfil · ${activeProfileCount}` : 'Perfil';
+
+  const hasPantryItems = safePantry.length > 0;
+  const houseScore =
+    typeof habitStats?.houseScore === 'number' && Number.isFinite(habitStats.houseScore)
+      ? Math.round(habitStats.houseScore)
+      : null;
+  const streakWeeks = Number(habitStats?.currentStreakWeeks || 0);
+  const houseTone = getHouseScoreTone(hasPantryItems ? houseScore : null);
+
+  const statusPillLabel = useMemo(() => {
+    if (hasPantryItems && houseScore !== null) {
+      if (streakWeeks > 0) {
+        return `Casa ${houseScore} · 🔥 ${streakWeeks} sem`;
+      }
+      return `Casa ${houseScore} · ${safePantry.length} ${
+        safePantry.length === 1 ? 'ítem' : 'ítems'
+      }`;
+    }
+    if (streakWeeks > 0) {
+      return `Mi Casa · 🔥 ${streakWeeks} sem`;
+    }
+    return 'Mi Casa · Armar despensa';
+  }, [hasPantryItems, houseScore, streakWeeks, safePantry.length]);
+
+  const resultsListExtraData = useMemo(
+    () => ({
+      isInShoppingList,
+      pending: habitStats?.shoppingPendingCount ?? 0,
+      checked: habitStats?.shoppingCheckedCount ?? 0,
+    }),
+    [isInShoppingList, habitStats?.shoppingPendingCount, habitStats?.shoppingCheckedCount]
+  );
 
   const executeSearch = useCallback(
     async (rawTerm, categoryOverride, options = {}) => {
@@ -257,6 +369,19 @@ const SearchScreen = ({ navigation }) => {
     }
   };
 
+  const handleQuickAddToList = useCallback(
+    (event, product) => {
+      event?.stopPropagation?.();
+      if (!product || typeof addToShoppingList !== 'function') return;
+      const barcodeKey = String(product.barcode || product.id || '').trim();
+      if (barcodeKey && typeof isInShoppingList === 'function' && isInShoppingList(barcodeKey)) {
+        return;
+      }
+      Promise.resolve(addToShoppingList(product)).catch(() => {});
+    },
+    [addToShoppingList, isInShoppingList]
+  );
+
   const openProduct = (item, passInitial = false) => {
     const trimmed = query.trim();
     if (trimmed.length >= 2) {
@@ -338,6 +463,11 @@ const SearchScreen = ({ navigation }) => {
     const isVerified =
       item.source === 'SaludAppble Verified' ||
       String(item.id || '').startsWith('verified_');
+    const itemBarcode = String(item.barcode || item.id || '').trim();
+    const inList =
+      typeof isInShoppingList === 'function' && itemBarcode
+        ? Boolean(isInShoppingList(itemBarcode))
+        : false;
 
     return (
       <PressableScale
@@ -389,7 +519,30 @@ const SearchScreen = ({ navigation }) => {
           </View>
         </View>
 
-        <Feather name="chevron-right" size={18} color={colors.text.light} />
+        <View style={styles.resultRightActions}>
+          <PressableScale
+            style={[styles.quickListPill, inList && styles.quickListPillAdded]}
+            onPress={(e) => handleQuickAddToList(e, item)}
+            scaleTo={0.92}
+            hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+            accessibilityRole="button"
+            accessibilityLabel={
+              inList ? 'En tu lista de súper' : 'Agregar a lista de súper'
+            }
+          >
+            <Feather
+              name="shopping-cart"
+              size={12}
+              color={inList ? colors.primaryDark : colors.text.secondary}
+            />
+            <Feather
+              name={inList ? 'check' : 'plus'}
+              size={12}
+              color={inList ? colors.primaryDark : colors.primary}
+            />
+          </PressableScale>
+          <Feather name="chevron-right" size={18} color={colors.text.light} />
+        </View>
       </PressableScale>
     );
   };
@@ -428,94 +581,186 @@ const SearchScreen = ({ navigation }) => {
     </ScrollView>
   );
 
-  const renderIdleDiscovery = () => (
-    <ScrollView
-      contentContainerStyle={[
-        styles.discoveryContent,
-        containerStyle,
-      ]}
-      showsVerticalScrollIndicator={false}
-      keyboardShouldPersistTaps="handled"
-    >
-      {/* Compact single-row Scan CTA bar */}
-      <PressableScale
-        style={[styles.scanCtaBar, { marginHorizontal: horizontalPadding }]}
-        onPress={() => navigation.navigate('Escanear')}
-        scaleTo={0.98}
-        accessibilityRole="button"
-        accessibilityLabel="Escanear código de barras"
+  const renderIdleDiscovery = () => {
+    const insightAccent = dailyInsight ? getInsightAccent(dailyInsight.safety) : null;
+
+    return (
+      <ScrollView
+        contentContainerStyle={[
+          styles.discoveryContent,
+          containerStyle,
+        ]}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
       >
-        <View style={styles.scanCtaLeft}>
-          <View style={styles.scanCtaIconWrap}>
-            <Feather name="camera" size={18} color={colors.premium.dark} />
+        {/* Compact single-row Scan CTA bar */}
+        <PressableScale
+          style={[styles.scanCtaBar, { marginHorizontal: horizontalPadding }]}
+          onPress={() => navigation.navigate('Escanear')}
+          scaleTo={0.98}
+          accessibilityRole="button"
+          accessibilityLabel="Escanear código de barras"
+        >
+          <View style={styles.scanCtaLeft}>
+            <View style={styles.scanCtaIconWrap}>
+              <Feather name="camera" size={18} color={colors.premium.dark} />
+            </View>
+            <Text style={styles.scanCtaTitle}>Escanear código</Text>
           </View>
-          <Text style={styles.scanCtaTitle}>Escanear código</Text>
-        </View>
-        <View style={styles.scanCtaChevron}>
-          <Feather name="chevron-right" size={18} color={colors.premium.textLight} />
-        </View>
-      </PressableScale>
+          <View style={styles.scanCtaChevron}>
+            <Feather name="chevron-right" size={18} color={colors.premium.textLight} />
+          </View>
+        </PressableScale>
 
-      {/* Recent searches */}
-      {recentSearches.length > 0 && (
-        <View style={styles.sectionBlock}>
-          <View style={[styles.sectionHeaderRow, { paddingHorizontal: horizontalPadding }]}>
-            <Text style={styles.sectionTitle}>Recientes</Text>
-            <PressableScale
-              onPress={handleClearRecents}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              scaleTo={0.94}
+        {/* Compact Status (Score de Casa + Racha) & Versus Strip */}
+        <View style={[styles.statusVersusRow, { marginHorizontal: horizontalPadding }]}>
+          <PressableScale
+            style={styles.houseStatusPill}
+            onPress={() =>
+              navigation.navigate('Historial', {
+                initialSection: hasPantryItems ? 'pantry' : 'progress',
+              })
+            }
+            scaleTo={0.97}
+            accessibilityRole="button"
+            accessibilityLabel={statusPillLabel}
+          >
+            <View style={[styles.houseStatusIconWrap, { backgroundColor: houseTone.iconBg }]}>
+              <Feather name="home" size={13} color={houseTone.iconColor} />
+            </View>
+            <Text
+              style={[styles.houseStatusText, isCompact && styles.houseStatusTextCompact]}
+              numberOfLines={1}
             >
-              <Text style={styles.clearLink}>Limpiar</Text>
-            </PressableScale>
-          </View>
-          <View style={[styles.recentsWrap, { paddingHorizontal: horizontalPadding }]}>
-            {recentSearches.slice(0, 8).map((term) => (
-              <PressableScale
-                key={term}
-                style={styles.recentChip}
-                onPress={() => {
-                  setQuery(term);
-                  executeSearch(term, selectedCategory, {
-                    dismissKeyboard: true,
-                    saveRecent: true,
-                  });
-                }}
-                scaleTo={0.95}
-              >
-                <Feather name="clock" size={12} color={colors.text.light} />
-                <Text style={styles.recentChipText} numberOfLines={1}>
-                  {term}
+              {statusPillLabel}
+            </Text>
+            <Feather name="chevron-right" size={14} color={colors.text.light} />
+          </PressableScale>
+
+          <PressableScale
+            style={[styles.versusPill, isCompact && styles.versusPillCompact]}
+            onPress={() => navigation.navigate('Compare')}
+            scaleTo={0.96}
+            accessibilityRole="button"
+            accessibilityLabel="Comparar productos"
+          >
+            <View style={styles.vsBadge}>
+              <Text style={styles.vsBadgeText}>VS</Text>
+            </View>
+            <Text style={[styles.versusPillText, isCompact && styles.versusPillTextCompact]}>
+              Comparar
+            </Text>
+          </PressableScale>
+        </View>
+
+        {/* Single 15-Second Daily Insight Card */}
+        {dailyInsight && dailyInsight.ingredientName && insightAccent && (
+          <PressableScale
+            style={[styles.insightCard, { marginHorizontal: horizontalPadding }]}
+            onPress={() =>
+              navigation.navigate('IngredientDetails', {
+                ingredientName: dailyInsight.ingredientName,
+                category: dailyInsight.category || 'general',
+              })
+            }
+            scaleTo={0.98}
+            accessibilityRole="button"
+            accessibilityLabel={`${dailyInsight.badgeLabel || 'Dato diario'}: ${dailyInsight.headline}`}
+          >
+            <View style={[styles.insightAccentBar, { backgroundColor: insightAccent.bar }]} />
+            <View style={styles.insightBody}>
+              <View style={styles.insightTextCol}>
+                <View style={styles.insightMetaRow}>
+                  <View
+                    style={[
+                      styles.insightBadge,
+                      { backgroundColor: insightAccent.badgeBg },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.insightBadgeText,
+                        { color: insightAccent.badgeText },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {dailyInsight.badgeLabel || 'Mito vs Ciencia'}
+                    </Text>
+                  </View>
+                </View>
+                <Text style={styles.insightHeadline} numberOfLines={1}>
+                  {dailyInsight.headline}
                 </Text>
+                <Text style={styles.insightSummary} numberOfLines={1}>
+                  {dailyInsight.summary}
+                </Text>
+              </View>
+              <Feather name="chevron-right" size={17} color={colors.text.light} />
+            </View>
+          </PressableScale>
+        )}
+
+        {/* Recent searches */}
+        {recentSearches.length > 0 && (
+          <View style={styles.sectionBlock}>
+            <View style={[styles.sectionHeaderRow, { paddingHorizontal: horizontalPadding }]}>
+              <Text style={styles.sectionTitle}>Recientes</Text>
+              <PressableScale
+                onPress={handleClearRecents}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                scaleTo={0.94}
+              >
+                <Text style={styles.clearLink}>Limpiar</Text>
               </PressableScale>
-            ))}
+            </View>
+            <View style={[styles.recentsWrap, { paddingHorizontal: horizontalPadding }]}>
+              {recentSearches.slice(0, 8).map((term) => (
+                <PressableScale
+                  key={term}
+                  style={styles.recentChip}
+                  onPress={() => {
+                    setQuery(term);
+                    executeSearch(term, selectedCategory, {
+                      dismissKeyboard: true,
+                      saveRecent: true,
+                    });
+                  }}
+                  scaleTo={0.95}
+                >
+                  <Feather name="clock" size={12} color={colors.text.light} />
+                  <Text style={styles.recentChipText} numberOfLines={1}>
+                    {term}
+                  </Text>
+                </PressableScale>
+              ))}
+            </View>
           </View>
-        </View>
-      )}
+        )}
 
-      {/* Verified Carousel */}
-      <View style={styles.sectionBlock}>
-        <View style={[styles.verifiedTitleRow, { paddingHorizontal: horizontalPadding }]}>
-          <View style={styles.verifiedHeaderIcon}>
-            <Feather name="shield" size={14} color={colors.primary} />
+        {/* Verified Carousel */}
+        <View style={styles.sectionBlock}>
+          <View style={[styles.verifiedTitleRow, { paddingHorizontal: horizontalPadding }]}>
+            <View style={styles.verifiedHeaderIcon}>
+              <Feather name="shield" size={14} color={colors.primary} />
+            </View>
+            <Text style={styles.sectionTitle}>Verificados</Text>
           </View>
-          <Text style={styles.sectionTitle}>Verificados</Text>
-        </View>
 
-        <FlatList
-          horizontal
-          data={verifiedProducts}
-          renderItem={renderVerifiedCard}
-          keyExtractor={(item) => item.id || item.barcode}
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={[
-            styles.carouselList,
-            { paddingHorizontal: horizontalPadding },
-          ]}
-        />
-      </View>
-    </ScrollView>
-  );
+          <FlatList
+            horizontal
+            data={verifiedProducts}
+            renderItem={renderVerifiedCard}
+            keyExtractor={(item) => item.id || item.barcode}
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={[
+              styles.carouselList,
+              { paddingHorizontal: horizontalPadding },
+            ]}
+          />
+        </View>
+      </ScrollView>
+    );
+  };
 
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
@@ -693,6 +938,7 @@ const SearchScreen = ({ navigation }) => {
         <FlatList
           key={`results-grid-${numColumns}`}
           data={results}
+          extraData={resultsListExtraData}
           numColumns={numColumns}
           columnWrapperStyle={numColumns > 1 ? styles.gridRow : undefined}
           renderItem={renderResultItem}
@@ -942,7 +1188,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: spacing.lg,
+    marginBottom: spacing.sm + 2,
     ...shadows.sm,
   },
   scanCtaLeft: {
@@ -971,6 +1217,141 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255, 255, 255, 0.1)',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  // Compact Status & Versus Strip
+  statusVersusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: spacing.sm + 4,
+  },
+  houseStatusPill: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    gap: 8,
+    ...shadows.sm,
+  },
+  houseStatusIconWrap: {
+    width: 24,
+    height: 24,
+    borderRadius: radii.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  houseStatusText: {
+    ...typography.caption,
+    color: colors.text.primary,
+    fontWeight: '700',
+    fontSize: 13,
+    flex: 1,
+  },
+  houseStatusTextCompact: {
+    fontSize: 12,
+  },
+  versusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    gap: 6,
+    ...shadows.sm,
+  },
+  versusPillCompact: {
+    paddingHorizontal: 9,
+    gap: 5,
+  },
+  vsBadge: {
+    backgroundColor: colors.primarySoft,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radii.sm - 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  vsBadgeText: {
+    ...typography.micro,
+    color: colors.primaryDark,
+    fontWeight: '800',
+    fontSize: 10,
+    letterSpacing: 0.4,
+  },
+  versusPillText: {
+    ...typography.caption,
+    color: colors.text.primary,
+    fontWeight: '700',
+    fontSize: 13,
+  },
+  versusPillTextCompact: {
+    fontSize: 12,
+  },
+  // 15-Second Daily Insight Card
+  insightCard: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    overflow: 'hidden',
+    marginBottom: spacing.lg,
+    ...shadows.sm,
+  },
+  insightAccentBar: {
+    width: 4,
+  },
+  insightBody: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 11,
+    paddingLeft: 12,
+    paddingRight: 10,
+    gap: 8,
+  },
+  insightTextCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  insightMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 4,
+  },
+  insightBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: radii.full,
+  },
+  insightBadgeText: {
+    ...typography.micro,
+    fontWeight: '700',
+    fontSize: 10,
+    letterSpacing: 0.2,
+  },
+  insightHeadline: {
+    ...typography.bodyBold,
+    color: colors.text.primary,
+    fontSize: 14,
+    lineHeight: 19,
+    marginBottom: 1,
+  },
+  insightSummary: {
+    ...typography.caption,
+    color: colors.text.secondary,
+    fontSize: 12,
+    lineHeight: 17,
   },
   sectionBlock: {
     marginBottom: spacing.lg,
@@ -1182,7 +1563,8 @@ const styles = StyleSheet.create({
   },
   resultContent: {
     flex: 1,
-    marginHorizontal: 12,
+    marginLeft: 12,
+    marginRight: 8,
   },
   resultName: {
     ...typography.bodyBold,
@@ -1201,6 +1583,27 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     alignItems: 'center',
     gap: 6,
+  },
+  resultRightActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  quickListPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.full,
+    paddingHorizontal: 9,
+    height: 30,
+  },
+  quickListPillAdded: {
+    backgroundColor: colors.primarySoft,
+    borderColor: colors.primary,
   },
   categoryBadge: {
     flexDirection: 'row',

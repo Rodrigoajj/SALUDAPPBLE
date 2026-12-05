@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -13,6 +13,9 @@ import { colors, spacing, radii, shadows, typography } from '../styles/theme';
 import { useApp } from '../context/AppContext';
 import ProductService from '../services/ProductService';
 import VerifiedService from '../services/VerifiedService';
+import { computeProductHealthScore } from '../services/HabitService';
+import SwapService from '../services/SwapService';
+import { buildProductShareMessage } from '../utils/compareProducts';
 import ProductArtwork from '../components/ProductArtwork';
 import ProductDetailsTab from '../components/ProductDetailsTab';
 import AIAnalysisTab from '../components/AIAnalysisTab';
@@ -92,7 +95,15 @@ const parseSealLabel = (seal) => {
 
 const ProductDetailsScreen = ({ route, navigation }) => {
   const { barcode, initialProduct } = route?.params || {};
-  const { userProfile } = useApp();
+  const {
+    userProfile,
+    isInPantry,
+    isInShoppingList,
+    togglePantry,
+    addToShoppingList,
+    recordSwap,
+    recordHabitActivity,
+  } = useApp();
   const { isCompact, horizontalPadding, containerStyle } = useResponsive();
 
   const [loading, setLoading] = useState(true);
@@ -102,15 +113,79 @@ const ProductDetailsScreen = ({ route, navigation }) => {
   const [isVerified, setIsVerified] = useState(false);
   const [isFav, setIsFav] = useState(false);
   const [segmentTrackWidth, setSegmentTrackWidth] = useState(0);
+  const [swaps, setSwaps] = useState([]);
+  const [swapsLoading, setSwapsLoading] = useState(false);
+  const [swapBanner, setSwapBanner] = useState(null);
+  const [swappedIds, setSwappedIds] = useState({});
+  const [savingSwapId, setSavingSwapId] = useState(null);
+  const [actionToast, setActionToast] = useState(null);
 
   const profileKey = JSON.stringify(userProfile || {});
   const productRef = useRef(null);
   const lastEvaluatedRef = useRef({ id: null, profileKey: null });
   const loadSeqRef = useRef(0);
+  const recordedViewKeyRef = useRef(null);
+  const toastTimerRef = useRef(null);
   const tabAnim = useRef(new Animated.Value(0)).current;
 
   const resolvedBarcode = barcode || initialProduct?.barcode || initialProduct?.id || null;
   const activeTabIndex = Math.max(0, TABS.findIndex((t) => t.key === activeTab));
+
+  const productId = useMemo(() => {
+    if (!product) return String(resolvedBarcode || '').trim();
+    return String(product.barcode || product.id || resolvedBarcode || '').trim();
+  }, [product, resolvedBarcode]);
+
+  // Unified synchronous 0–100 score derived from AIService + VerifiedService (zero contradiction)
+  const scoreData = useMemo(() => {
+    if (!product) return null;
+    try {
+      return computeProductHealthScore(product, userProfile);
+    } catch (_err) {
+      return null;
+    }
+  }, [product, userProfile]);
+
+  const shouldShowSwaps = Boolean(
+    scoreData && (scoreData.score100 < 75 || scoreData.profileAlertsCount > 0)
+  );
+
+  const inPantry = useMemo(() => {
+    if (!productId || typeof isInPantry !== 'function') return false;
+    try {
+      return Boolean(isInPantry(productId));
+    } catch (_err) {
+      return false;
+    }
+  }, [productId, isInPantry]);
+
+  const inShoppingList = useMemo(() => {
+    if (!productId || typeof isInShoppingList !== 'function') return false;
+    try {
+      return Boolean(isInShoppingList(productId));
+    } catch (_err) {
+      return false;
+    }
+  }, [productId, isInShoppingList]);
+
+  const showToast = useCallback((message) => {
+    if (!message) return;
+    setActionToast(message);
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      setActionToast(null);
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     Animated.spring(tabAnim, {
@@ -125,6 +200,8 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setErrorState(null);
+    setSwapBanner(null);
+    setSwappedIds({});
 
     try {
       let data = null;
@@ -204,6 +281,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
 
   useEffect(() => {
     setActiveTab('health');
+    recordedViewKeyRef.current = null;
     loadProduct();
 
     return () => {
@@ -246,6 +324,73 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     };
   }, [profileKey, userProfile, loading, resolvedBarcode]);
 
+  // Record view activity once per product load
+  useEffect(() => {
+    if (!product || !scoreData || loading) return;
+    const viewKey = String(product.barcode || product.id || resolvedBarcode || '').trim();
+    if (!viewKey || recordedViewKeyRef.current === viewKey) return;
+
+    recordedViewKeyRef.current = viewKey;
+    if (typeof recordHabitActivity === 'function') {
+      try {
+        recordHabitActivity('view', {
+          barcode: viewKey,
+          verdict: scoreData.verdict,
+          pantryZone: scoreData.pantryZone,
+        });
+      } catch (_err) {
+        // Non-blocking habit telemetry
+      }
+    }
+  }, [product, scoreData, loading, resolvedBarcode, recordHabitActivity]);
+
+  // Instant verified swaps + async enrichment when product has room to improve
+  useEffect(() => {
+    if (!product || !shouldShowSwaps) {
+      setSwaps([]);
+      setSwapsLoading(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+
+    try {
+      const quick =
+        typeof SwapService?.getQuickVerifiedSwapsSync === 'function'
+          ? SwapService.getQuickVerifiedSwapsSync(product, userProfile, 3)
+          : [];
+      setSwaps(Array.isArray(quick) ? quick : []);
+    } catch (_err) {
+      setSwaps([]);
+    }
+
+    setSwapsLoading(true);
+
+    const enrichSwaps = async () => {
+      try {
+        if (typeof SwapService?.findBetterAlternatives === 'function') {
+          const better = await SwapService.findBetterAlternatives(product, userProfile, {
+            maxResults: 3,
+          });
+          if (!cancelled && Array.isArray(better) && better.length > 0) {
+            setSwaps(better);
+          }
+        }
+      } catch (_err) {
+        // Keep synchronous quick verified swaps
+      } finally {
+        if (!cancelled) {
+          setSwapsLoading(false);
+        }
+      }
+    };
+
+    enrichSwaps();
+    return () => {
+      cancelled = true;
+    };
+  }, [product, userProfile, shouldShowSwaps]);
+
   const handleToggleFavorite = useCallback(async () => {
     if (!product) return;
     try {
@@ -256,25 +401,101 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     }
   }, [product]);
 
+  const handleTogglePantry = useCallback(async () => {
+    if (!product || typeof togglePantry !== 'function') return;
+    const wasInPantry = inPantry;
+    try {
+      await togglePantry(product);
+      showToast(wasInPantry ? 'Quitado de Mi Despensa' : 'Añadido a Mi Despensa');
+    } catch (_err) {
+      showToast('No pudimos actualizar tu despensa');
+    }
+  }, [product, togglePantry, inPantry, showToast]);
+
+  const handleAddToList = useCallback(async () => {
+    if (!product || typeof addToShoppingList !== 'function') return;
+    const alreadyInList = inShoppingList;
+    try {
+      await addToShoppingList(product);
+      showToast(alreadyInList ? 'Ya está en tu lista' : 'Añadido a tu Lista de Súper');
+    } catch (_err) {
+      showToast('No pudimos añadir a tu lista');
+    }
+  }, [product, addToShoppingList, inShoppingList, showToast]);
+
+  const handleCompare = useCallback(() => {
+    if (!product) return;
+    navigation.navigate('Compare', { productA: product });
+  }, [navigation, product]);
+
+  const handleReplaceWithSwap = useCallback(
+    async (swap) => {
+      if (!product || !swap?.product || typeof recordSwap !== 'function') return;
+      const swapKey = String(
+        swap.product.barcode || swap.product.id || swap.product.name || ''
+      ).trim();
+      if (!swapKey || savingSwapId === swapKey) return;
+
+      setSavingSwapId(swapKey);
+      try {
+        await recordSwap(product, swap.product);
+        setSwappedIds((prev) => ({ ...prev, [swapKey]: true }));
+        setSwapBanner({
+          scoreDelta: typeof swap.scoreDelta === 'number' ? swap.scoreDelta : 0,
+          productName: swap.product.name || 'mejor opción',
+        });
+      } catch (_err) {
+        showToast('No pudimos guardar el cambio');
+      } finally {
+        setSavingSwapId(null);
+      }
+    },
+    [product, recordSwap, savingSwapId, showToast]
+  );
+
+  const handleGoToMiCasaProgress = useCallback(() => {
+    try {
+      navigation.navigate('MainTabs', {
+        screen: 'Historial',
+        params: { initialSection: 'progress' },
+      });
+    } catch (_err) {
+      navigation.navigate('Historial', { initialSection: 'progress' });
+    }
+  }, [navigation]);
+
   const handleShare = useCallback(async () => {
     if (!product) return;
-    const assessment = product.healthAssessment;
-    const statusMeta = getStatusMeta(assessment?.status);
-    const scorePart =
-      typeof assessment?.score === 'number' ? ` (${assessment.score}/5)` : '';
-    const sealsPart =
-      assessment?.seals?.length > 0
-        ? `Sellos: ${assessment.seals.map((s) => s.label).join(', ')}`
-        : null;
+    let message = '';
+    try {
+      message = buildProductShareMessage(
+        product,
+        scoreData,
+        product.aiEvaluation || product.healthAssessment
+      );
+    } catch (_err) {
+      const assessment = product.healthAssessment;
+      const statusMeta = getStatusMeta(scoreData?.verdict || assessment?.status);
+      const scorePart =
+        typeof scoreData?.score100 === 'number'
+          ? ` (${scoreData.score100}/100)`
+          : typeof assessment?.score === 'number'
+            ? ` (${assessment.score}/5)`
+            : '';
+      const sealsPart =
+        assessment?.seals?.length > 0
+          ? `Sellos: ${assessment.seals.map((s) => s.label).join(', ')}`
+          : null;
 
-    const message = [
-      `${product.name}${product.brand ? ` — ${product.brand}` : ''}`,
-      `${statusMeta.label}${scorePart}`,
-      sealsPart,
-      'SaludAppble',
-    ]
-      .filter(Boolean)
-      .join('\n');
+      message = [
+        `${product.name}${product.brand ? ` — ${product.brand}` : ''}`,
+        `${statusMeta.label}${scorePart}`,
+        sealsPart,
+        'Analizado con SaludAppble',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
 
     try {
       await Share.share({
@@ -284,7 +505,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     } catch (_err) {
       // Dismissed or unavailable
     }
-  }, [product]);
+  }, [product, scoreData]);
 
   useEffect(() => {
     if (!product) {
@@ -423,15 +644,28 @@ const ProductDetailsScreen = ({ route, navigation }) => {
 
   const renderHealthAssessment = () => {
     const assessment = product?.healthAssessment || {};
-    const statusMeta = getStatusMeta(assessment.status);
-    const hasScore = typeof assessment.score === 'number' && !Number.isNaN(assessment.score);
-    const clampedScore = hasScore ? Math.max(0, Math.min(5, assessment.score)) : 0;
-    const scorePercent = hasScore ? Math.max(6, Math.round((clampedScore / 5) * 100)) : 0;
+    const unifiedVerdict = scoreData?.verdict || assessment.status;
+    const statusMeta = getStatusMeta(unifiedVerdict);
+    const hasScore100 =
+      typeof scoreData?.score100 === 'number' && !Number.isNaN(scoreData.score100);
+    const hasScore5 =
+      typeof assessment.score === 'number' && !Number.isNaN(assessment.score);
+    const hasScore = hasScore100 || hasScore5;
+    const clampedScore5 = hasScore5 ? Math.max(0, Math.min(5, assessment.score)) : 0;
+    const scorePercent = hasScore100
+      ? Math.max(6, Math.min(100, Math.round(scoreData.score100)))
+      : hasScore5
+        ? Math.max(6, Math.round((clampedScore5 / 5) * 100))
+        : 0;
 
     const personalAlerts = Array.isArray(assessment.personalAlerts)
       ? assessment.personalAlerts
-      : [];
-    const hasHighAlert = personalAlerts.some((a) => a.severity === 'high');
+      : Array.isArray(scoreData?.profileAlerts)
+        ? scoreData.profileAlerts
+        : [];
+    const hasHighAlert = personalAlerts.some(
+      (a) => a.severity === 'high' || a.severity === 'bad'
+    );
     const groups = Array.isArray(assessment.groups) ? assessment.groups : [];
     const warnings = Array.isArray(assessment.warnings) ? assessment.warnings : [];
     const contraindications = Array.isArray(assessment.contraindications)
@@ -442,6 +676,9 @@ const ProductDetailsScreen = ({ route, navigation }) => {
       ...warnings.map((text) => ({ text, tone: 'error' })),
       ...contraindications.map((text) => ({ text, tone: 'warning' })),
     ];
+
+    const showSwapsBlock =
+      shouldShowSwaps && (swaps.length > 0 || swapsLoading || Boolean(swapBanner));
 
     return (
       <ScrollView
@@ -468,9 +705,9 @@ const ProductDetailsScreen = ({ route, navigation }) => {
             {hasScore && (
               <View style={styles.scoreValueWrap}>
                 <Text style={[styles.scoreValueNum, { color: statusMeta.color }]}>
-                  {assessment.score}
+                  {hasScore100 ? scoreData.score100 : assessment.score}
                 </Text>
-                <Text style={styles.scoreValueMax}>/5</Text>
+                <Text style={styles.scoreValueMax}>{hasScore100 ? '/100' : '/5'}</Text>
               </View>
             )}
           </View>
@@ -522,7 +759,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
             </View>
 
             {personalAlerts.map((alert, idx) => {
-              const isHigh = alert.severity === 'high';
+              const isHigh = alert.severity === 'high' || alert.severity === 'bad';
               return (
                 <View
                   key={`${alert.profileKey || 'alert'}-${idx}`}
@@ -554,6 +791,166 @@ const ProductDetailsScreen = ({ route, navigation }) => {
                 </View>
               );
             })}
+          </View>
+        )}
+
+        {/* Smart Swaps Section (Cambios Inteligentes) — only when score < 75 or profile alerts exist */}
+        {showSwapsBlock && (
+          <View style={styles.swapsSection}>
+            <View style={styles.swapsSectionHeader}>
+              <View style={styles.swapsTitleRow}>
+                <View style={styles.swapsHeaderIcon}>
+                  <Icon name="repeat" size={14} color={colors.primaryDark} />
+                </View>
+                <Text style={styles.swapsSectionTitle}>Cambios Inteligentes</Text>
+              </View>
+              <Text style={styles.swapsSectionHint}>Toca para VS</Text>
+            </View>
+
+            {swapBanner && (
+              <View style={styles.swapSuccessBanner}>
+                <View style={styles.swapSuccessLeft}>
+                  <Icon name="check-circle" size={16} color={colors.primaryDark} />
+                  <Text style={styles.swapSuccessText} numberOfLines={1}>
+                    Cambio guardado
+                    {swapBanner.scoreDelta > 0 ? ` · +${swapBanner.scoreDelta} pts` : ''}
+                  </Text>
+                </View>
+                <PressableScale
+                  onPress={handleGoToMiCasaProgress}
+                  style={styles.swapSuccessLink}
+                  accessibilityRole="button"
+                  accessibilityLabel="Ver progreso en Mi Casa"
+                >
+                  <Text style={styles.swapSuccessLinkText}>Mi Casa</Text>
+                  <Icon name="chevron-right" size={13} color={colors.primaryDark} />
+                </PressableScale>
+              </View>
+            )}
+
+            {swaps.length === 0 && swapsLoading ? (
+              <View style={styles.swapsList}>
+                {[0, 1].map((idx) => (
+                  <View key={idx} style={styles.swapCardSkeleton}>
+                    <SkeletonBox width={48} height={48} borderRadius={radii.md} />
+                    <View style={styles.swapCardBody}>
+                      <SkeletonBox width="70%" height={14} borderRadius={radii.sm} />
+                      <SkeletonBox
+                        width="45%"
+                        height={11}
+                        borderRadius={radii.sm}
+                        style={{ marginTop: 6 }}
+                      />
+                      <SkeletonBox
+                        width="85%"
+                        height={11}
+                        borderRadius={radii.sm}
+                        style={{ marginTop: 6 }}
+                      />
+                    </View>
+                  </View>
+                ))}
+              </View>
+            ) : (
+              <View style={styles.swapsList}>
+                {swaps.map((swap, idx) => {
+                  const swapProd = swap?.product;
+                  if (!swapProd) return null;
+                  const swapKey = String(
+                    swapProd.barcode || swapProd.id || swapProd.name || idx
+                  ).trim();
+                  const isReplaced = Boolean(swappedIds[swapKey]);
+                  const isSaving = savingSwapId === swapKey;
+
+                  return (
+                    <PressableScale
+                      key={`swap-${swapKey}-${idx}`}
+                      scaleTo={0.985}
+                      style={styles.swapCard}
+                      onPress={() =>
+                        navigation.navigate('Compare', {
+                          productA: product,
+                          productB: swapProd,
+                        })
+                      }
+                      accessibilityRole="button"
+                      accessibilityLabel={`Comparar con ${swapProd.name}`}
+                    >
+                      <View style={styles.swapCardTop}>
+                        <ProductArtwork
+                          product={swapProd}
+                          size={48}
+                          borderRadius={radii.md}
+                        />
+
+                        <View style={styles.swapCardBody}>
+                          <View style={styles.swapCardNameRow}>
+                            <Text style={styles.swapCardName} numberOfLines={1}>
+                              {swapProd.name || 'Mejor opción'}
+                            </Text>
+                            <View style={styles.swapDeltaPill}>
+                              <Text style={styles.swapDeltaText}>
+                                {typeof swap.scoreDelta === 'number' && swap.scoreDelta > 0
+                                  ? `+${swap.scoreDelta} pts`
+                                  : `${swap.score100 ?? ''}/100`}
+                              </Text>
+                            </View>
+                          </View>
+
+                          <Text style={styles.swapCardBrand} numberOfLines={1}>
+                            {swapProd.brand || 'Verificado'}
+                          </Text>
+
+                          {!!swap.reason && (
+                            <Text style={styles.swapCardReason} numberOfLines={1}>
+                              {swap.reason}
+                            </Text>
+                          )}
+                        </View>
+                      </View>
+
+                      <View style={styles.swapCardFooter}>
+                        <View style={styles.swapCompareHint}>
+                          <Icon name="columns" size={12} color={colors.text.secondary} />
+                          <Text style={styles.swapCompareHintText}>Comparar 1 a 1</Text>
+                        </View>
+
+                        <PressableScale
+                          scaleTo={0.95}
+                          disabled={isSaving || isReplaced}
+                          onPress={(e) => {
+                            if (e && typeof e.stopPropagation === 'function') {
+                              e.stopPropagation();
+                            }
+                            handleReplaceWithSwap(swap);
+                          }}
+                          style={[
+                            styles.swapReplaceBtn,
+                            isReplaced && styles.swapReplaceBtnDone,
+                          ]}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Marcar que reemplacé por ${swapProd.name}`}
+                        >
+                          <Icon
+                            name={isReplaced ? 'check' : 'repeat'}
+                            size={12}
+                            color={isReplaced ? colors.primaryDark : colors.white}
+                          />
+                          <Text
+                            style={[
+                              styles.swapReplaceBtnText,
+                              isReplaced && styles.swapReplaceBtnTextDone,
+                            ]}
+                          >
+                            {isReplaced ? 'Reemplazado' : 'Lo reemplacé'}
+                          </Text>
+                        </PressableScale>
+                      </View>
+                    </PressableScale>
+                  );
+                })}
+              </View>
+            )}
           </View>
         )}
 
@@ -745,6 +1142,17 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     ? product.healthAssessment.seals
     : [];
 
+  const heroVerdictMeta = getStatusMeta(scoreData?.verdict || product.healthAssessment?.status);
+  const heroVerdictLabel =
+    scoreData?.verdictLabel ||
+    (scoreData?.verdict === 'good'
+      ? 'Bueno'
+      : scoreData?.verdict === 'regular'
+        ? 'Moderado'
+        : scoreData?.verdict === 'bad'
+          ? 'Evitar'
+          : heroVerdictMeta.label);
+
   const brandQuantityLine = [
     product.brand || 'Marca desconocida',
     product.quantity ? String(product.quantity).trim() : null,
@@ -752,7 +1160,9 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     .filter(Boolean)
     .join(' · ');
 
-  const hasHeroBadges = isVerified || nutriStyle || novaMeta || !seals.length;
+  const hasHeroBadges = Boolean(
+    scoreData || isVerified || nutriStyle || novaMeta || !seals.length
+  );
   const segmentWidth =
     segmentTrackWidth > 8 ? (segmentTrackWidth - 8) / TABS.length : 0;
   const indicatorTranslateX = tabAnim.interpolate({
@@ -786,6 +1196,58 @@ const ProductDetailsScreen = ({ route, navigation }) => {
 
               {hasHeroBadges && (
                 <View style={styles.badgesStrip}>
+                  {scoreData && typeof scoreData.score100 === 'number' && (
+                    <>
+                      <View
+                        style={[
+                          styles.heroScorePill,
+                          {
+                            backgroundColor: heroVerdictMeta.bg,
+                            borderColor: heroVerdictMeta.color,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.heroScoreNum,
+                            { color: heroVerdictMeta.color },
+                          ]}
+                        >
+                          {scoreData.score100}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.heroScoreMax,
+                            { color: heroVerdictMeta.color },
+                          ]}
+                        >
+                          /100
+                        </Text>
+                      </View>
+
+                      <View
+                        style={[
+                          styles.heroVerdictPill,
+                          { backgroundColor: heroVerdictMeta.bg },
+                        ]}
+                      >
+                        <Icon
+                          name={heroVerdictMeta.icon}
+                          size={11}
+                          color={heroVerdictMeta.color}
+                        />
+                        <Text
+                          style={[
+                            styles.heroVerdictText,
+                            { color: heroVerdictMeta.color },
+                          ]}
+                        >
+                          {heroVerdictLabel}
+                        </Text>
+                      </View>
+                    </>
+                  )}
+
                   {isVerified && (
                     <View style={styles.verifiedPill}>
                       <Icon name="check-circle" size={11} color={colors.white} />
@@ -813,7 +1275,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
                     </View>
                   )}
 
-                  {!isVerified && !nutriStyle && !novaMeta && (
+                  {!scoreData && !isVerified && !nutriStyle && !novaMeta && (
                     <View style={styles.categoryPill}>
                       <Text style={styles.categoryPillText}>{categoryLabel}</Text>
                     </View>
@@ -839,6 +1301,115 @@ const ProductDetailsScreen = ({ route, navigation }) => {
                   </View>
                 );
               })}
+            </View>
+          )}
+        </View>
+      </View>
+
+      {/* Compact 1-Tap Action Strip */}
+      <View style={styles.actionStripWrapper}>
+        <View style={[containerStyle, { paddingHorizontal: horizontalPadding }]}>
+          <View style={styles.actionStripRow}>
+            <PressableScale
+              scaleTo={0.95}
+              onPress={handleTogglePantry}
+              style={[
+                styles.actionPill,
+                inPantry && styles.actionPillEmerald,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={inPantry ? 'En despensa' : 'Añadir a despensa'}
+            >
+              <Icon
+                name={inPantry ? 'check' : 'home'}
+                size={14}
+                color={inPantry ? colors.primaryDark : colors.text.secondary}
+              />
+              <Text
+                style={[
+                  styles.actionPillText,
+                  isCompact && styles.actionPillTextCompact,
+                  inPantry && styles.actionPillTextEmerald,
+                ]}
+                numberOfLines={1}
+              >
+                {inPantry ? 'En despensa' : 'Despensa'}
+              </Text>
+            </PressableScale>
+
+            <PressableScale
+              scaleTo={0.95}
+              onPress={handleAddToList}
+              style={[
+                styles.actionPill,
+                inShoppingList && styles.actionPillSky,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={inShoppingList ? 'En lista' : 'Añadir a lista'}
+            >
+              <Icon
+                name={inShoppingList ? 'check' : 'shopping-cart'}
+                size={14}
+                color={inShoppingList ? colors.status.info : colors.text.secondary}
+              />
+              <Text
+                style={[
+                  styles.actionPillText,
+                  isCompact && styles.actionPillTextCompact,
+                  inShoppingList && styles.actionPillTextSky,
+                ]}
+                numberOfLines={1}
+              >
+                {inShoppingList ? 'En lista' : 'Lista'}
+              </Text>
+            </PressableScale>
+
+            <PressableScale
+              scaleTo={0.95}
+              onPress={handleCompare}
+              style={styles.actionPill}
+              accessibilityRole="button"
+              accessibilityLabel="Comparar producto"
+            >
+              <Icon name="columns" size={14} color={colors.primaryDark} />
+              <Text
+                style={[
+                  styles.actionPillText,
+                  isCompact && styles.actionPillTextCompact,
+                  styles.actionPillTextVs,
+                ]}
+                numberOfLines={1}
+              >
+                VS
+              </Text>
+            </PressableScale>
+
+            <PressableScale
+              scaleTo={0.95}
+              onPress={handleShare}
+              style={styles.actionPill}
+              accessibilityRole="button"
+              accessibilityLabel="Compartir producto"
+            >
+              <Icon name="share-2" size={14} color={colors.text.secondary} />
+              <Text
+                style={[
+                  styles.actionPillText,
+                  isCompact && styles.actionPillTextCompact,
+                ]}
+                numberOfLines={1}
+              >
+                Compartir
+              </Text>
+            </PressableScale>
+          </View>
+
+          {!!actionToast && (
+            <View style={styles.actionToastPill}>
+              <Icon name="check-circle" size={13} color={colors.primaryDark} />
+              <Text style={styles.actionToastText} numberOfLines={1}>
+                {actionToast}
+              </Text>
             </View>
           )}
         </View>
@@ -1050,8 +1621,285 @@ const styles = StyleSheet.create({
   },
   segmentedWrapper: {
     backgroundColor: colors.background,
-    paddingTop: spacing.sm + 4,
+    paddingTop: spacing.xs + 2,
     paddingBottom: spacing.xs + 2,
+  },
+  heroScorePill: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: radii.full,
+    borderWidth: 1.5,
+  },
+  heroScoreNum: {
+    fontSize: 12.5,
+    fontWeight: '900',
+    lineHeight: 15,
+  },
+  heroScoreMax: {
+    fontSize: 9,
+    fontWeight: '700',
+    opacity: 0.85,
+  },
+  heroVerdictPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radii.full,
+    gap: 4,
+  },
+  heroVerdictText: {
+    ...typography.micro,
+    fontWeight: '700',
+  },
+  actionStripWrapper: {
+    backgroundColor: colors.background,
+    paddingTop: spacing.sm + 2,
+    paddingBottom: spacing.xs,
+  },
+  actionStripRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  actionPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingVertical: 8,
+    paddingHorizontal: 6,
+    gap: 5,
+    ...shadows.sm,
+  },
+  actionPillEmerald: {
+    backgroundColor: colors.primarySoft,
+    borderColor: colors.primary,
+  },
+  actionPillSky: {
+    backgroundColor: colors.status.infoBg,
+    borderColor: colors.status.info,
+  },
+  actionPillText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: colors.text.primary,
+  },
+  actionPillTextCompact: {
+    fontSize: 10.5,
+  },
+  actionPillTextEmerald: {
+    color: colors.primaryDark,
+  },
+  actionPillTextSky: {
+    color: colors.status.info,
+  },
+  actionPillTextVs: {
+    color: colors.primaryDark,
+    fontWeight: '800',
+  },
+  actionToastPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    alignSelf: 'center',
+    gap: 6,
+    marginTop: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: radii.full,
+    backgroundColor: colors.primarySoft,
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+  },
+  actionToastText: {
+    ...typography.micro,
+    color: colors.primaryDark,
+    fontWeight: '700',
+  },
+  swapsSection: {
+    marginBottom: spacing.sm + 4,
+  },
+  swapsSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: spacing.xs + 4,
+    paddingHorizontal: 2,
+  },
+  swapsTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  swapsHeaderIcon: {
+    width: 26,
+    height: 26,
+    borderRadius: radii.full,
+    backgroundColor: colors.primarySoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  swapsSectionTitle: {
+    ...typography.bodyBold,
+    color: colors.text.primary,
+  },
+  swapsSectionHint: {
+    ...typography.micro,
+    color: colors.text.light,
+    fontWeight: '600',
+  },
+  swapSuccessBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: colors.primarySoft,
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+    borderRadius: radii.md,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    marginBottom: spacing.sm,
+    gap: 8,
+  },
+  swapSuccessLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    flex: 1,
+  },
+  swapSuccessText: {
+    ...typography.caption,
+    fontWeight: '800',
+    color: colors.primaryDark,
+    flex: 1,
+  },
+  swapSuccessLink: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.white,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: radii.full,
+    gap: 2,
+  },
+  swapSuccessLinkText: {
+    ...typography.micro,
+    color: colors.primaryDark,
+    fontWeight: '700',
+  },
+  swapsList: {
+    gap: 9,
+  },
+  swapCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#DCFCE7',
+    ...shadows.sm,
+  },
+  swapCardSkeleton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    gap: 12,
+  },
+  swapCardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+  },
+  swapCardBody: {
+    flex: 1,
+  },
+  swapCardNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  swapCardName: {
+    ...typography.caption,
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.text.primary,
+    flex: 1,
+  },
+  swapDeltaPill: {
+    backgroundColor: colors.primarySoft,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: radii.full,
+  },
+  swapDeltaText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: colors.primaryDark,
+  },
+  swapCardBrand: {
+    ...typography.micro,
+    color: colors.text.secondary,
+    fontWeight: '500',
+    marginTop: 1,
+  },
+  swapCardReason: {
+    ...typography.micro,
+    color: colors.primaryDark,
+    fontWeight: '600',
+    marginTop: 4,
+  },
+  swapCardFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 10,
+    paddingTop: 9,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
+    gap: 8,
+  },
+  swapCompareHint: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  swapCompareHintText: {
+    ...typography.micro,
+    color: colors.text.secondary,
+    fontWeight: '600',
+  },
+  swapReplaceBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.primary,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: radii.full,
+    gap: 5,
+  },
+  swapReplaceBtnDone: {
+    backgroundColor: colors.primarySoft,
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+  },
+  swapReplaceBtnText: {
+    ...typography.micro,
+    color: colors.white,
+    fontWeight: '700',
+  },
+  swapReplaceBtnTextDone: {
+    color: colors.primaryDark,
   },
   segmentedTrack: {
     flexDirection: 'row',

@@ -12,6 +12,7 @@ import ScanScreen from '../screens/ScanScreen';
 import HistoryScreen from '../screens/HistoryScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import ProductDetailsScreen from '../screens/ProductDetailsScreen';
+import CompareScreen from '../screens/CompareScreen';
 import IngredientDetailsScreen from '../screens/IngredientDetailsScreen';
 import LegalScreen from '../screens/LegalScreen';
 import { colors, radii, shadows, spacing, typography } from '../styles/theme';
@@ -108,11 +109,11 @@ function MainTabs() {
         name="Historial"
         component={HistoryScreen}
         options={{
-          headerShown: true,
-          title: 'Historial',
-          tabBarLabel: 'Historial',
+          headerShown: false,
+          title: 'Mi Casa',
+          tabBarLabel: 'Mi Casa',
           tabBarIcon: ({ color, focused }) => (
-            <TabIcon name="clock" color={color} focused={focused} />
+            <TabIcon name="home" color={color} focused={focused} />
           ),
         }}
       />
@@ -175,6 +176,11 @@ export default function MainNavigator() {
             name="ProductDetails"
             component={ProductDetailsScreen}
             options={{ title: 'Análisis del Producto' }}
+          />
+          <Stack.Screen
+            name="Compare"
+            component={CompareScreen}
+            options={{ title: 'Comparar VS' }}
           />
           <Stack.Screen
             name="IngredientDetails"

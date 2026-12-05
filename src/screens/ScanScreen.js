@@ -21,12 +21,18 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { StatusBar } from 'expo-status-bar';
 import { Feather } from '@expo/vector-icons';
 import { colors, spacing, radii, shadows, typography } from '../styles/theme';
+import { useApp } from '../context/AppContext';
+import ProductService from '../services/ProductService';
+import ProductArtwork from '../components/ProductArtwork';
 import { useResponsive, PressableScale } from '../utils/responsive';
 
 const CORNER_SIZE = 30;
 const CORNER_THICKNESS = 4;
 const CORNER_RADIUS = 16;
 const LOCK_FLASH_MS = 280;
+const COMPARE_REARM_MS = 700;
+const COMPARE_DUPLICATE_REARM_MS = 900;
+const COMPARE_HINT_DURATION_MS = 2400;
 
 const BARCODE_TYPES = ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'code39'];
 const BARCODE_SCANNER_SETTINGS = { barcodeTypes: BARCODE_TYPES };
@@ -38,10 +44,21 @@ const WEB_SAMPLE_BARCODES = [
   { label: 'RXBAR Chocolate', code: '0857777004232', category: 'Snack' },
 ];
 
-const ScanScreen = ({ navigation }) => {
+const getCompareShortName = (product, code) => {
+  const rawName = String(product?.name || '').trim();
+  if (rawName) {
+    return rawName.length > 26 ? `${rawName.slice(0, 25).trim()}…` : rawName;
+  }
+  const cleanCode = String(code || '').trim();
+  return cleanCode ? `#${cleanCode}` : 'Producto 1';
+};
+
+const ScanScreen = (props) => {
+  const { route, navigation } = props;
   const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
   const { width, isCompact, isTablet, containerStyle, horizontalPadding } = useResponsive();
+  const { userProfile, recordHabitActivity } = useApp();
   const [permission, requestPermission, getPermission] = useCameraPermissions();
 
   const [appState, setAppState] = useState(AppState.currentState || 'active');
@@ -52,15 +69,28 @@ const ScanScreen = ({ navigation }) => {
 
   const [scanned, setScanned] = useState(false);
   const [lockDetected, setLockDetected] = useState(false);
+  const [lockLabel, setLockLabel] = useState('Código detectado');
   const [torchOn, setTorchOn] = useState(false);
   const [manualModalVisible, setManualModalVisible] = useState(false);
   const [manualCode, setManualCode] = useState('');
   const [manualError, setManualError] = useState('');
 
+  // Comparar 2 state
+  const [scanMode, setScanMode] = useState('normal');
+  const [firstCompareProduct, setFirstCompareProduct] = useState(null);
+  const [firstCompareCode, setFirstCompareCode] = useState(null);
+  const [compareHint, setCompareHint] = useState('');
+
   const laserAnim = useRef(new Animated.Value(0)).current;
   const lockScaleAnim = useRef(new Animated.Value(1)).current;
   const lockFlashAnim = useRef(new Animated.Value(0)).current;
   const navTimerRef = useRef(null);
+  const lockFadeTimerRef = useRef(null);
+  const hintTimerRef = useRef(null);
+  const previewFetchIdRef = useRef(0);
+  const firstCompareProductRef = useRef(null);
+  const firstCompareCodeRef = useRef(null);
+  const scanModeRef = useRef('normal');
 
   const isAppActive = appState === 'active';
   const hasPermission = Boolean(permission?.granted);
@@ -76,7 +106,49 @@ const ScanScreen = ({ navigation }) => {
       clearTimeout(navTimerRef.current);
       navTimerRef.current = null;
     }
+    if (lockFadeTimerRef.current) {
+      clearTimeout(lockFadeTimerRef.current);
+      lockFadeTimerRef.current = null;
+    }
   }, []);
+
+  const clearCompareHint = useCallback(() => {
+    if (hintTimerRef.current) {
+      clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+    setCompareHint('');
+  }, []);
+
+  const showCompareHint = useCallback((message) => {
+    if (hintTimerRef.current) {
+      clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+    setCompareHint(message);
+    hintTimerRef.current = setTimeout(() => {
+      hintTimerRef.current = null;
+      setCompareHint('');
+    }, COMPARE_HINT_DURATION_MS);
+  }, []);
+
+  const clearCompareDraft = useCallback(() => {
+    previewFetchIdRef.current += 1;
+    firstCompareProductRef.current = null;
+    firstCompareCodeRef.current = null;
+    setFirstCompareProduct(null);
+    setFirstCompareCode(null);
+    clearCompareHint();
+  }, [clearCompareHint]);
+
+  const trackScanActivity = useCallback(
+    (barcode) => {
+      if (typeof recordHabitActivity === 'function' && barcode) {
+        Promise.resolve(recordHabitActivity('scan', { barcode })).catch(() => {});
+      }
+    },
+    [recordHabitActivity]
+  );
 
   // Track AppState so iOS permission dialog dismissal & Settings return refresh cleanly
   useEffect(() => {
@@ -94,8 +166,10 @@ const ScanScreen = ({ navigation }) => {
   useFocusEffect(
     useCallback(() => {
       clearPendingNav();
+      clearCompareHint();
       setScanned(false);
       setLockDetected(false);
+      setLockLabel('Código detectado');
       setCameraError(null);
       lockScaleAnim.setValue(1);
       lockFlashAnim.setValue(0);
@@ -104,13 +178,54 @@ const ScanScreen = ({ navigation }) => {
       }
       return () => {
         clearPendingNav();
+        clearCompareHint();
+        previewFetchIdRef.current += 1;
         setTorchOn(false);
         setCameraReady(false);
         setCameraMountReady(false);
         setLockDetected(false);
       };
-    }, [getPermission, clearPendingNav, lockScaleAnim, lockFlashAnim])
+    }, [getPermission, clearPendingNav, clearCompareHint, lockScaleAnim, lockFlashAnim])
   );
+
+  // Sync Comparar 2 route params on focus (e.g. jumping from CompareScreen with Product A preloaded)
+  useEffect(() => {
+    if (!isFocused) return;
+    const modeParam = route?.params?.mode;
+    const compareProdParam = route?.params?.compareWithProduct;
+    if (modeParam === undefined && compareProdParam === undefined) return;
+
+    if (modeParam === 'compare' || compareProdParam) {
+      setScanMode('compare');
+      scanModeRef.current = 'compare';
+      clearCompareHint();
+      if (compareProdParam) {
+        const preloadedCode = String(
+          compareProdParam.barcode || compareProdParam.id || ''
+        ).trim();
+        previewFetchIdRef.current += 1;
+        firstCompareProductRef.current = compareProdParam;
+        firstCompareCodeRef.current = preloadedCode || null;
+        setFirstCompareProduct(compareProdParam);
+        setFirstCompareCode(preloadedCode || null);
+      } else if (compareProdParam === null) {
+        clearCompareDraft();
+      }
+    } else if (modeParam === 'normal') {
+      setScanMode('normal');
+      scanModeRef.current = 'normal';
+      clearCompareDraft();
+    }
+
+    navigation.setParams?.({ mode: undefined, compareWithProduct: undefined });
+  }, [
+    isFocused,
+    route?.params?.mode,
+    route?.params?.compareWithProduct,
+    navigation,
+    clearCompareHint,
+    clearCompareDraft,
+  ]);
 
   // Delay CameraView mount briefly after focus/permission/app-active so iOS finishes
   // dismissing the system permission sheet & tab transition before starting AVCaptureSession.
@@ -196,21 +311,9 @@ const ScanScreen = ({ navigation }) => {
     setCameraKey((prev) => prev + 1);
   }, []);
 
-  const navigateWithBarcode = useCallback(
-    (rawBarcode, options = {}) => {
-      const { withLockFlash = false } = options;
-      const clean = String(rawBarcode || '').trim();
-      if (!clean) return;
-
-      clearPendingNav();
-      setScanned(true);
-      setTorchOn(false);
-
-      if (!withLockFlash) {
-        navigation.navigate('ProductDetails', { barcode: clean });
-        return;
-      }
-
+  const playLockFlash = useCallback(
+    (labelText = 'Código detectado') => {
+      setLockLabel(labelText);
       setLockDetected(true);
       lockFlashAnim.setValue(0);
       lockScaleAnim.setValue(1);
@@ -243,14 +346,153 @@ const ScanScreen = ({ navigation }) => {
           }),
         ]),
       ]).start();
+    },
+    [lockFlashAnim, lockScaleAnim]
+  );
+
+  const navigateWithBarcode = useCallback(
+    (rawBarcode, options = {}) => {
+      const { withLockFlash = false } = options;
+      const cleanCode = String(rawBarcode || '').trim();
+      if (!cleanCode) return;
+
+      const activeMode = scanModeRef.current;
+
+      // Mode: Comparar 2
+      if (activeMode === 'compare') {
+        const existingCodeA =
+          firstCompareCodeRef.current ||
+          String(
+            firstCompareProductRef.current?.barcode ||
+              firstCompareProductRef.current?.id ||
+              ''
+          ).trim();
+        const existingIdA = String(firstCompareProductRef.current?.id || '').trim();
+
+        // Barcode #1
+        if (!existingCodeA) {
+          clearPendingNav();
+          clearCompareHint();
+          trackScanActivity(cleanCode);
+
+          firstCompareCodeRef.current = cleanCode;
+          firstCompareProductRef.current = null;
+          setFirstCompareCode(cleanCode);
+          setFirstCompareProduct(null);
+
+          // Quietly resolve preview in background while keeping barcode fallback visible
+          const fetchId = ++previewFetchIdRef.current;
+          ProductService.getProductByBarcode(cleanCode, userProfile)
+            .then((prod) => {
+              if (fetchId !== previewFetchIdRef.current) return;
+              if (firstCompareCodeRef.current !== cleanCode) return;
+              if (prod) {
+                firstCompareProductRef.current = prod;
+                setFirstCompareProduct(prod);
+              }
+            })
+            .catch(() => {
+              // Silent fallback: CompareScreen will fetch by barcodeA
+            });
+
+          if (!withLockFlash) {
+            setScanned(false);
+            return;
+          }
+
+          setScanned(true);
+          playLockFlash('1/2 listo');
+
+          lockFadeTimerRef.current = setTimeout(() => {
+            lockFadeTimerRef.current = null;
+            setLockDetected(false);
+          }, LOCK_FLASH_MS);
+
+          navTimerRef.current = setTimeout(() => {
+            navTimerRef.current = null;
+            setScanned(false);
+          }, COMPARE_REARM_MS);
+          return;
+        }
+
+        // Duplicate barcode check on scan #2
+        if (cleanCode === existingCodeA || (existingIdA && cleanCode === existingIdA)) {
+          showCompareHint('Escanea un producto distinto');
+          if (withLockFlash) {
+            clearPendingNav();
+            setScanned(true);
+            navTimerRef.current = setTimeout(() => {
+              navTimerRef.current = null;
+              setScanned(false);
+            }, COMPARE_DUPLICATE_REARM_MS);
+          }
+          return;
+        }
+
+        // Barcode #2 -> navigate straight to Compare
+        clearPendingNav();
+        clearCompareHint();
+        setScanned(true);
+        setTorchOn(false);
+        trackScanActivity(cleanCode);
+
+        const finishCompareNavigation = () => {
+          const productA = firstCompareProductRef.current;
+          const barcodeA = existingCodeA;
+          previewFetchIdRef.current += 1;
+          firstCompareProductRef.current = null;
+          firstCompareCodeRef.current = null;
+          setFirstCompareProduct(null);
+          setFirstCompareCode(null);
+          setLockDetected(false);
+          navigation.navigate('Compare', {
+            productA,
+            barcodeA,
+            barcodeB: cleanCode,
+          });
+        };
+
+        if (!withLockFlash) {
+          finishCompareNavigation();
+          return;
+        }
+
+        playLockFlash('Comparando...');
+        navTimerRef.current = setTimeout(() => {
+          navTimerRef.current = null;
+          finishCompareNavigation();
+        }, LOCK_FLASH_MS);
+        return;
+      }
+
+      // Mode: Normal
+      clearPendingNav();
+      setScanned(true);
+      setTorchOn(false);
+      trackScanActivity(cleanCode);
+
+      if (!withLockFlash) {
+        navigation.navigate('ProductDetails', { barcode: cleanCode });
+        return;
+      }
+
+      playLockFlash('Código detectado');
 
       navTimerRef.current = setTimeout(() => {
         navTimerRef.current = null;
         setLockDetected(false);
-        navigation.navigate('ProductDetails', { barcode: clean });
+        navigation.navigate('ProductDetails', { barcode: cleanCode });
       }, LOCK_FLASH_MS);
     },
-    [navigation, clearPendingNav, lockFlashAnim, lockScaleAnim]
+    [
+      navigation,
+      userProfile,
+      clearPendingNav,
+      clearCompareHint,
+      showCompareHint,
+      trackScanActivity,
+      playLockFlash,
+    ]
   );
 
   const handleBarCodeScanned = useCallback(
@@ -277,10 +519,38 @@ const ScanScreen = ({ navigation }) => {
     setCameraError(message);
   }, []);
 
+  const handleModeChange = useCallback(
+    (nextMode) => {
+      if (nextMode === scanModeRef.current) return;
+      clearPendingNav();
+      clearCompareHint();
+      setLockDetected(false);
+      setScanned(false);
+      setScanMode(nextMode);
+      scanModeRef.current = nextMode;
+    },
+    [clearPendingNav, clearCompareHint]
+  );
+
+  const handleClearCompareDraft = useCallback(() => {
+    clearPendingNav();
+    clearCompareDraft();
+    setScanned(false);
+    setLockDetected(false);
+  }, [clearPendingNav, clearCompareDraft]);
+
   const handleManualSubmit = () => {
     const clean = manualCode.replace(/\s+/g, '');
     if (clean.length < 4) {
       setManualError('Ingresa al menos 4 dígitos.');
+      return;
+    }
+    if (
+      scanModeRef.current === 'compare' &&
+      firstCompareCodeRef.current &&
+      clean === firstCompareCodeRef.current
+    ) {
+      setManualError('Escanea o ingresa un producto distinto.');
       return;
     }
     setManualError('');
@@ -300,83 +570,108 @@ const ScanScreen = ({ navigation }) => {
     setManualError('');
   };
 
-  const renderManualModal = () => (
-    <Modal
-      visible={manualModalVisible}
-      transparent
-      animationType="slide"
-      onRequestClose={closeManualModal}
-    >
-      <KeyboardAvoidingView
-        style={styles.modalBackdrop}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+  const hasFirstCompare = Boolean(firstCompareCode || firstCompareProduct);
+  const firstCompareShortName = getCompareShortName(firstCompareProduct, firstCompareCode);
+
+  const renderManualModal = () => {
+    const isCompareSecond = scanMode === 'compare' && hasFirstCompare;
+    const modalHeading =
+      scanMode === 'compare'
+        ? isCompareSecond
+          ? '2° producto (Comparar)'
+          : '1° producto (Comparar)'
+        : 'Código manual';
+    const submitLabel =
+      scanMode === 'compare'
+        ? isCompareSecond
+          ? 'Comparar ahora'
+          : 'Fijar 1° producto'
+        : 'Analizar';
+
+    return (
+      <Modal
+        visible={manualModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={closeManualModal}
       >
-        <TouchableOpacity
-          style={StyleSheet.absoluteFillObject}
-          activeOpacity={1}
-          onPress={closeManualModal}
-        />
-        <View style={[styles.modalSheet, isTablet && styles.modalSheetTablet]}>
-          <View style={styles.modalHandle} />
-          <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Código manual</Text>
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <TouchableOpacity
+            style={StyleSheet.absoluteFillObject}
+            activeOpacity={1}
+            onPress={closeManualModal}
+          />
+          <View style={[styles.modalSheet, isTablet && styles.modalSheetTablet]}>
+            <View style={styles.modalHandle} />
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>{modalHeading}</Text>
+              <PressableScale
+                style={styles.modalCloseBtn}
+                onPress={closeManualModal}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                scaleTo={0.92}
+                accessibilityLabel="Cerrar"
+              >
+                <Feather name="x" size={18} color={colors.text.secondary} />
+              </PressableScale>
+            </View>
+
+            <View style={styles.modalInputWrap}>
+              <Feather name="hash" size={18} color={colors.text.light} />
+              <TextInput
+                style={styles.modalInput}
+                placeholder="7501055310866"
+                placeholderTextColor={colors.text.light}
+                value={manualCode}
+                onChangeText={(val) => {
+                  setManualCode(val);
+                  if (manualError) setManualError('');
+                }}
+                keyboardType="number-pad"
+                autoFocus
+                returnKeyType="search"
+                onSubmitEditing={handleManualSubmit}
+              />
+              {manualCode.length > 0 && (
+                <PressableScale
+                  onPress={() => setManualCode('')}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  scaleTo={0.9}
+                >
+                  <Feather name="x-circle" size={16} color={colors.text.light} />
+                </PressableScale>
+              )}
+            </View>
+
+            {Boolean(manualError) && (
+              <Text style={styles.modalError}>{manualError}</Text>
+            )}
+
             <PressableScale
-              style={styles.modalCloseBtn}
-              onPress={closeManualModal}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              scaleTo={0.92}
-              accessibilityLabel="Cerrar"
+              style={styles.modalSubmitBtn}
+              onPress={handleManualSubmit}
+              scaleTo={0.97}
             >
-              <Feather name="x" size={18} color={colors.text.secondary} />
+              <Feather
+                name={scanMode === 'compare' ? 'columns' : 'search'}
+                size={17}
+                color={colors.white}
+              />
+              <Text style={styles.modalSubmitText}>{submitLabel}</Text>
             </PressableScale>
           </View>
-
-          <View style={styles.modalInputWrap}>
-            <Feather name="hash" size={18} color={colors.text.light} />
-            <TextInput
-              style={styles.modalInput}
-              placeholder="7501055310866"
-              placeholderTextColor={colors.text.light}
-              value={manualCode}
-              onChangeText={(val) => {
-                setManualCode(val);
-                if (manualError) setManualError('');
-              }}
-              keyboardType="number-pad"
-              autoFocus
-              returnKeyType="search"
-              onSubmitEditing={handleManualSubmit}
-            />
-            {manualCode.length > 0 && (
-              <PressableScale
-                onPress={() => setManualCode('')}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                scaleTo={0.9}
-              >
-                <Feather name="x-circle" size={16} color={colors.text.light} />
-              </PressableScale>
-            )}
-          </View>
-
-          {Boolean(manualError) && (
-            <Text style={styles.modalError}>{manualError}</Text>
-          )}
-
-          <PressableScale
-            style={styles.modalSubmitBtn}
-            onPress={handleManualSubmit}
-            scaleTo={0.97}
-          >
-            <Feather name="search" size={17} color={colors.white} />
-            <Text style={styles.modalSubmitText}>Analizar</Text>
-          </PressableScale>
-        </View>
-      </KeyboardAvoidingView>
-    </Modal>
-  );
+        </KeyboardAvoidingView>
+      </Modal>
+    );
+  };
 
   // Web Fallback
   if (Platform.OS === 'web') {
+    const isWebCompareSecond = scanMode === 'compare' && hasFirstCompare;
+
     return (
       <SafeAreaView style={styles.webSafeContainer}>
         <ScrollView
@@ -388,19 +683,107 @@ const ScanScreen = ({ navigation }) => {
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.webCard}>
-            <View style={styles.webIconCircle}>
-              <Feather name="camera-off" size={28} color={colors.primary} />
+            {/* Mode Switcher on Web so Comparar 2 is testable on web too */}
+            <View style={styles.webModeSegment}>
+              <PressableScale
+                style={[
+                  styles.webModeOption,
+                  scanMode === 'normal' && styles.webModeOptionActive,
+                ]}
+                onPress={() => handleModeChange('normal')}
+                scaleTo={0.97}
+              >
+                <Text
+                  style={[
+                    styles.webModeOptionText,
+                    scanMode === 'normal' && styles.webModeOptionTextActive,
+                  ]}
+                >
+                  Normal
+                </Text>
+              </PressableScale>
+              <PressableScale
+                style={[
+                  styles.webModeOption,
+                  scanMode === 'compare' && styles.webModeOptionActive,
+                ]}
+                onPress={() => handleModeChange('compare')}
+                scaleTo={0.97}
+              >
+                <Feather
+                  name="columns"
+                  size={13}
+                  color={scanMode === 'compare' ? colors.white : colors.text.secondary}
+                />
+                <Text
+                  style={[
+                    styles.webModeOptionText,
+                    scanMode === 'compare' && styles.webModeOptionTextActive,
+                  ]}
+                >
+                  Comparar 2
+                </Text>
+              </PressableScale>
             </View>
-            <Text style={styles.webTitle}>Escáner en móvil</Text>
-            <Text style={styles.webSubtitle}>
-              Ingresa un código de barras para analizar en web.
+
+            <View style={styles.webIconCircle}>
+              <Feather
+                name={scanMode === 'compare' ? 'columns' : 'camera-off'}
+                size={26}
+                color={colors.primary}
+              />
+            </View>
+            <Text style={styles.webTitle}>
+              {scanMode === 'compare' ? 'Comparar 2 productos' : 'Escáner en móvil'}
             </Text>
+            <Text style={styles.webSubtitle}>
+              {scanMode === 'compare'
+                ? isWebCompareSecond
+                  ? 'Ingresa o elige el 2° código para ver el ganador.'
+                  : 'Elige o ingresa 2 códigos de barras para compararlos.'
+                : 'Ingresa un código de barras para analizar en web.'}
+            </Text>
+
+            {scanMode === 'compare' && hasFirstCompare && (
+              <View style={styles.webCompareDraftPill}>
+                <ProductArtwork
+                  product={firstCompareProduct}
+                  name={firstCompareProduct?.name || firstCompareCode}
+                  size={34}
+                  borderRadius={8}
+                />
+                <View style={styles.webCompareDraftBody}>
+                  <Text style={styles.webCompareDraftTitle} numberOfLines={1}>
+                    1/2 listo · {firstCompareShortName}
+                  </Text>
+                  <Text style={styles.webCompareDraftSub} numberOfLines={1}>
+                    Escanea o elige el 2°
+                  </Text>
+                </View>
+                <PressableScale
+                  style={styles.webCompareDraftClear}
+                  onPress={handleClearCompareDraft}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  scaleTo={0.9}
+                  accessibilityLabel="Quitar primer producto"
+                >
+                  <Feather name="x" size={14} color={colors.text.secondary} />
+                </PressableScale>
+              </View>
+            )}
+
+            {Boolean(compareHint) && (
+              <View style={styles.webHintBanner}>
+                <Feather name="alert-circle" size={14} color={colors.status.warning} />
+                <Text style={styles.webHintText}>{compareHint}</Text>
+              </View>
+            )}
 
             <View style={styles.webInputWrap}>
               <Feather name="hash" size={18} color={colors.text.light} />
               <TextInput
                 style={styles.webInput}
-                placeholder="3017620422003"
+                placeholder={isWebCompareSecond ? 'Código del 2° producto' : '3017620422003'}
                 placeholderTextColor={colors.text.light}
                 value={manualCode}
                 onChangeText={(val) => {
@@ -421,29 +804,52 @@ const ScanScreen = ({ navigation }) => {
               onPress={handleManualSubmit}
               scaleTo={0.97}
             >
-              <Feather name="search" size={17} color={colors.white} />
-              <Text style={styles.webSubmitButtonText}>Buscar</Text>
+              <Feather
+                name={scanMode === 'compare' ? 'columns' : 'search'}
+                size={17}
+                color={colors.white}
+              />
+              <Text style={styles.webSubmitButtonText}>
+                {scanMode === 'compare'
+                  ? isWebCompareSecond
+                    ? 'Comparar'
+                    : 'Fijar 1° producto'
+                  : 'Buscar'}
+              </Text>
             </PressableScale>
 
             <View style={styles.samplesSection}>
               <Text style={styles.samplesHeading}>Ejemplos</Text>
               <View style={styles.samplesGrid}>
-                {WEB_SAMPLE_BARCODES.map((sample) => (
-                  <PressableScale
-                    key={sample.code}
-                    style={styles.sampleChip}
-                    onPress={() => navigateWithBarcode(sample.code, { withLockFlash: false })}
-                    scaleTo={0.98}
-                  >
-                    <View>
-                      <Text style={styles.sampleLabel}>{sample.label}</Text>
-                      <Text style={styles.sampleMeta}>
-                        {sample.category} · {sample.code}
-                      </Text>
-                    </View>
-                    <Feather name="arrow-right" size={15} color={colors.primary} />
-                  </PressableScale>
-                ))}
+                {WEB_SAMPLE_BARCODES.map((sample) => {
+                  const isSelectedFirst =
+                    scanMode === 'compare' && firstCompareCode === sample.code;
+                  return (
+                    <PressableScale
+                      key={sample.code}
+                      style={[
+                        styles.sampleChip,
+                        isSelectedFirst && styles.sampleChipSelected,
+                      ]}
+                      onPress={() => navigateWithBarcode(sample.code, { withLockFlash: false })}
+                      scaleTo={0.98}
+                    >
+                      <View style={styles.sampleInfo}>
+                        <Text style={styles.sampleLabel}>{sample.label}</Text>
+                        <Text style={styles.sampleMeta}>
+                          {sample.category} · {sample.code}
+                        </Text>
+                      </View>
+                      {isSelectedFirst ? (
+                        <View style={styles.samplePickedBadge}>
+                          <Text style={styles.samplePickedText}>1°</Text>
+                        </View>
+                      ) : (
+                        <Feather name="arrow-right" size={15} color={colors.primary} />
+                      )}
+                    </PressableScale>
+                  );
+                })}
               </View>
             </View>
           </View>
@@ -515,6 +921,12 @@ const ScanScreen = ({ navigation }) => {
   });
 
   const shouldRenderCamera = isFocused && hasPermission && isAppActive && cameraMountReady;
+  const idleBottomLabel =
+    scanMode === 'compare'
+      ? hasFirstCompare
+        ? 'Escanea el 2° producto'
+        : 'Escanea el 1° producto'
+      : 'Centra el código';
 
   return (
     <View style={styles.cameraContainer}>
@@ -527,7 +939,7 @@ const ScanScreen = ({ navigation }) => {
           style={styles.camera}
           facing="back"
           mode="picture"
-          active={isFocused && isAppActive && !manualModalVisible}
+          active={isFocused && isAppActive && cameraMountReady && !manualModalVisible}
           enableTorch={torchOn}
           barcodeScannerSettings={BARCODE_SCANNER_SETTINGS}
           onBarcodeScanned={scanned || manualModalVisible ? undefined : handleBarCodeScanned}
@@ -540,7 +952,7 @@ const ScanScreen = ({ navigation }) => {
 
       {/* Clean full-screen HUD overlay (no abutting semi-transparent boxes / no Retina seams) */}
       <View style={styles.hudOverlay} pointerEvents="box-none">
-        {/* Top Controls */}
+        {/* Top Controls + Compact Mode Segmented Pill */}
         <View
           style={[
             styles.topBar,
@@ -550,33 +962,83 @@ const ScanScreen = ({ navigation }) => {
             },
           ]}
         >
-          <PressableScale
-            style={[styles.controlPill, torchOn && styles.controlPillActive]}
-            onPress={() => setTorchOn((prev) => !prev)}
-            scaleTo={0.94}
-            accessibilityRole="button"
-            accessibilityLabel={torchOn ? 'Apagar linterna' : 'Encender linterna'}
-          >
-            <Feather
-              name={torchOn ? 'zap' : 'zap-off'}
-              size={15}
-              color={torchOn ? colors.premium.dark : colors.white}
-            />
-            <Text style={[styles.controlPillText, torchOn && styles.controlPillTextActive]}>
-              Linterna
-            </Text>
-          </PressableScale>
+          <View style={styles.topBarRow}>
+            <PressableScale
+              style={[styles.controlPill, torchOn && styles.controlPillActive]}
+              onPress={() => setTorchOn((prev) => !prev)}
+              scaleTo={0.94}
+              accessibilityRole="button"
+              accessibilityLabel={torchOn ? 'Apagar linterna' : 'Encender linterna'}
+            >
+              <Feather
+                name={torchOn ? 'zap' : 'zap-off'}
+                size={15}
+                color={torchOn ? colors.premium.dark : colors.white}
+              />
+              <Text style={[styles.controlPillText, torchOn && styles.controlPillTextActive]}>
+                Linterna
+              </Text>
+            </PressableScale>
 
-          <PressableScale
-            style={styles.controlPill}
-            onPress={openManualModal}
-            scaleTo={0.94}
-            accessibilityRole="button"
-            accessibilityLabel="Ingresar código manual"
-          >
-            <Feather name="edit-3" size={15} color={colors.white} />
-            <Text style={styles.controlPillText}>Manual</Text>
-          </PressableScale>
+            <PressableScale
+              style={styles.controlPill}
+              onPress={openManualModal}
+              scaleTo={0.94}
+              accessibilityRole="button"
+              accessibilityLabel="Ingresar código manual"
+            >
+              <Feather name="edit-3" size={15} color={colors.white} />
+              <Text style={styles.controlPillText}>Manual</Text>
+            </PressableScale>
+          </View>
+
+          {/* Compact translucent Normal | Comparar 2 segmented pill */}
+          <View style={styles.modeSegmentWrap}>
+            <PressableScale
+              style={[
+                styles.modeSegmentOption,
+                scanMode === 'normal' && styles.modeSegmentOptionActive,
+              ]}
+              onPress={() => handleModeChange('normal')}
+              scaleTo={0.95}
+              accessibilityRole="button"
+              accessibilityLabel="Modo escaneo normal"
+            >
+              <Text
+                style={[
+                  styles.modeSegmentText,
+                  scanMode === 'normal' && styles.modeSegmentTextActive,
+                ]}
+              >
+                Normal
+              </Text>
+            </PressableScale>
+
+            <PressableScale
+              style={[
+                styles.modeSegmentOption,
+                scanMode === 'compare' && styles.modeSegmentOptionActive,
+              ]}
+              onPress={() => handleModeChange('compare')}
+              scaleTo={0.95}
+              accessibilityRole="button"
+              accessibilityLabel="Modo Comparar 2 productos"
+            >
+              <Feather
+                name="columns"
+                size={12}
+                color={scanMode === 'compare' ? colors.premium.dark : 'rgba(255, 255, 255, 0.85)'}
+              />
+              <Text
+                style={[
+                  styles.modeSegmentText,
+                  scanMode === 'compare' && styles.modeSegmentTextActive,
+                ]}
+              >
+                Comparar 2
+              </Text>
+            </PressableScale>
+          </View>
         </View>
 
         {/* Center Reticle or Error / Loading state */}
@@ -603,51 +1065,88 @@ const ScanScreen = ({ navigation }) => {
               </PressableScale>
             </View>
           ) : (
-            <View style={styles.reticleContainer} pointerEvents="none">
-              <Animated.View
-                style={[
-                  styles.reticleFrame,
-                  {
-                    width: reticleWidth,
-                    height: reticleHeight,
-                    transform: [{ scale: lockScaleAnim }],
-                  },
-                  lockDetected && styles.reticleFrameLocked,
-                ]}
-              >
-                {/* Instant emerald lock flash fill */}
+            <>
+              {/* Floating glass pill when 1/2 product is locked in Comparar 2 mode */}
+              {scanMode === 'compare' && hasFirstCompare && (
+                <View
+                  style={[
+                    styles.compareDraftPill,
+                    { maxWidth: Math.min(reticleWidth + 28, width - horizontalPadding * 2) },
+                  ]}
+                >
+                  <ProductArtwork
+                    product={firstCompareProduct}
+                    name={firstCompareProduct?.name || firstCompareCode}
+                    size={34}
+                    borderRadius={8}
+                  />
+                  <View style={styles.compareDraftBody}>
+                    <Text style={styles.compareDraftTitle} numberOfLines={1}>
+                      1/2 listo · {firstCompareShortName}
+                    </Text>
+                    <Text style={styles.compareDraftSub} numberOfLines={1}>
+                      Escanea el 2°
+                    </Text>
+                  </View>
+                  <PressableScale
+                    style={styles.compareDraftClearBtn}
+                    onPress={handleClearCompareDraft}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    scaleTo={0.9}
+                    accessibilityRole="button"
+                    accessibilityLabel="Quitar primer producto"
+                  >
+                    <Feather name="x" size={14} color={colors.white} />
+                  </PressableScale>
+                </View>
+              )}
+
+              <View style={styles.reticleContainer} pointerEvents="none">
                 <Animated.View
                   style={[
-                    styles.lockFlashOverlay,
-                    { opacity: lockFlashAnim },
+                    styles.reticleFrame,
+                    {
+                      width: reticleWidth,
+                      height: reticleHeight,
+                      transform: [{ scale: lockScaleAnim }],
+                    },
+                    lockDetected && styles.reticleFrameLocked,
                   ]}
-                  pointerEvents="none"
-                />
+                >
+                  {/* Instant emerald lock flash fill */}
+                  <Animated.View
+                    style={[
+                      styles.lockFlashOverlay,
+                      { opacity: lockFlashAnim },
+                    ]}
+                    pointerEvents="none"
+                  />
 
-                {/* Four aligned emerald corner brackets */}
-                <View style={[styles.corner, styles.cornerTL, lockDetected && styles.cornerLocked]} />
-                <View style={[styles.corner, styles.cornerTR, lockDetected && styles.cornerLocked]} />
-                <View style={[styles.corner, styles.cornerBL, lockDetected && styles.cornerLocked]} />
-                <View style={[styles.corner, styles.cornerBR, lockDetected && styles.cornerLocked]} />
+                  {/* Four aligned emerald corner brackets */}
+                  <View style={[styles.corner, styles.cornerTL, lockDetected && styles.cornerLocked]} />
+                  <View style={[styles.corner, styles.cornerTR, lockDetected && styles.cornerLocked]} />
+                  <View style={[styles.corner, styles.cornerBL, lockDetected && styles.cornerLocked]} />
+                  <View style={[styles.corner, styles.cornerBR, lockDetected && styles.cornerLocked]} />
 
-                {/* Loading indicator while native camera warms up */}
-                {!cameraReady ? (
-                  <View style={styles.cameraWarmupWrap}>
-                    <ActivityIndicator size="small" color="#4ADE80" />
-                  </View>
-                ) : (
-                  !scanned &&
-                  !manualModalVisible && (
-                    <Animated.View
-                      style={[
-                        styles.scanLaser,
-                        { transform: [{ translateY: laserTranslateY }] },
-                      ]}
-                    />
-                  )
-                )}
-              </Animated.View>
-            </View>
+                  {/* Loading indicator while native camera warms up */}
+                  {!cameraReady ? (
+                    <View style={styles.cameraWarmupWrap}>
+                      <ActivityIndicator size="small" color="#4ADE80" />
+                    </View>
+                  ) : (
+                    !scanned &&
+                    !manualModalVisible && (
+                      <Animated.View
+                        style={[
+                          styles.scanLaser,
+                          { transform: [{ translateY: laserTranslateY }] },
+                        ]}
+                      />
+                    )
+                  )}
+                </Animated.View>
+              </View>
+            </>
           )}
         </View>
 
@@ -656,9 +1155,14 @@ const ScanScreen = ({ navigation }) => {
           {lockDetected ? (
             <View style={styles.detectedPill}>
               <Feather name="check-circle" size={15} color={colors.white} />
-              <Text style={styles.detectedPillText}>Código detectado</Text>
+              <Text style={styles.detectedPillText}>{lockLabel}</Text>
             </View>
-          ) : scanned ? (
+          ) : Boolean(compareHint) ? (
+            <View style={styles.compareHintPill}>
+              <Feather name="alert-circle" size={15} color={colors.white} />
+              <Text style={styles.detectedPillText}>{compareHint}</Text>
+            </View>
+          ) : scanned && scanMode === 'normal' ? (
             <PressableScale
               style={styles.resetPill}
               onPress={() => setScanned(false)}
@@ -669,8 +1173,12 @@ const ScanScreen = ({ navigation }) => {
             </PressableScale>
           ) : (
             <View style={styles.bottomPill}>
-              <Feather name="maximize" size={14} color={colors.primaryLight} />
-              <Text style={styles.bottomPillText}>Centra el código</Text>
+              <Feather
+                name={scanMode === 'compare' ? 'columns' : 'maximize'}
+                size={14}
+                color={colors.primaryLight}
+              />
+              <Text style={styles.bottomPillText}>{idleBottomLabel}</Text>
             </View>
           )}
         </View>
@@ -700,11 +1208,46 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   topBar: {
+    paddingBottom: spacing.md,
+    backgroundColor: 'rgba(2, 6, 23, 0.36)',
+    gap: 10,
+  },
+  topBarRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingBottom: spacing.md,
-    backgroundColor: 'rgba(2, 6, 23, 0.36)',
+  },
+  modeSegmentWrap: {
+    flexDirection: 'row',
+    alignSelf: 'center',
+    alignItems: 'center',
+    backgroundColor: 'rgba(15, 23, 42, 0.72)',
+    borderRadius: radii.full,
+    padding: 3,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+    gap: 3,
+  },
+  modeSegmentOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: radii.full,
+  },
+  modeSegmentOptionActive: {
+    backgroundColor: colors.primarySoft,
+  },
+  modeSegmentText: {
+    ...typography.caption,
+    color: 'rgba(255, 255, 255, 0.88)',
+    fontWeight: '700',
+    fontSize: 12,
+  },
+  modeSegmentTextActive: {
+    color: colors.premium.dark,
   },
   controlPill: {
     flexDirection: 'row',
@@ -735,6 +1278,46 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: spacing.lg,
+  },
+  compareDraftPill: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: 'rgba(15, 23, 42, 0.86)',
+    borderRadius: radii.lg,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(74, 222, 128, 0.5)',
+    ...shadows.md,
+  },
+  compareDraftBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  compareDraftTitle: {
+    ...typography.caption,
+    color: colors.white,
+    fontWeight: '700',
+    fontSize: 13,
+    lineHeight: 17,
+  },
+  compareDraftSub: {
+    ...typography.micro,
+    color: colors.primaryLight,
+    fontWeight: '600',
+    fontSize: 11,
+    marginTop: 1,
+  },
+  compareDraftClearBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: radii.full,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   reticleContainer: {
     alignItems: 'center',
@@ -886,6 +1469,18 @@ const styles = StyleSheet.create({
     borderRadius: radii.full,
     borderWidth: 1,
     borderColor: '#86EFAC',
+    ...shadows.md,
+  },
+  compareHintPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: colors.status.warning,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: '#FDE68A',
     ...shadows.md,
   },
   detectedPillText: {
@@ -1086,6 +1681,89 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     ...shadows.md,
   },
+  webModeSegment: {
+    flexDirection: 'row',
+    backgroundColor: colors.surfaceAlt,
+    borderRadius: radii.full,
+    padding: 3,
+    marginBottom: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    gap: 4,
+  },
+  webModeOption: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    borderRadius: radii.full,
+  },
+  webModeOptionActive: {
+    backgroundColor: colors.primary,
+  },
+  webModeOptionText: {
+    ...typography.caption,
+    color: colors.text.secondary,
+    fontWeight: '700',
+    fontSize: 13,
+  },
+  webModeOptionTextActive: {
+    color: colors.white,
+  },
+  webCompareDraftPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: colors.primarySoft,
+    borderRadius: radii.md,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginBottom: spacing.sm + 2,
+    borderWidth: 1,
+    borderColor: colors.primary,
+  },
+  webCompareDraftBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  webCompareDraftTitle: {
+    ...typography.caption,
+    color: colors.premium.dark,
+    fontWeight: '700',
+    fontSize: 13,
+  },
+  webCompareDraftSub: {
+    ...typography.micro,
+    color: colors.primaryDark,
+    fontWeight: '600',
+    marginTop: 1,
+  },
+  webCompareDraftClear: {
+    width: 26,
+    height: 26,
+    borderRadius: radii.full,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  webHintBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: colors.status.warningBg,
+    borderRadius: radii.md,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: spacing.sm + 2,
+  },
+  webHintText: {
+    ...typography.caption,
+    color: colors.status.warning,
+    fontWeight: '600',
+    flex: 1,
+  },
   webIconCircle: {
     width: 60,
     height: 60,
@@ -1169,6 +1847,14 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
   },
+  sampleChipSelected: {
+    backgroundColor: colors.primarySoft,
+    borderColor: colors.primary,
+  },
+  sampleInfo: {
+    flex: 1,
+    marginRight: spacing.sm,
+  },
   sampleLabel: {
     ...typography.bodyBold,
     color: colors.text.primary,
@@ -1178,6 +1864,18 @@ const styles = StyleSheet.create({
     ...typography.micro,
     color: colors.text.secondary,
     marginTop: 1,
+  },
+  samplePickedBadge: {
+    backgroundColor: colors.primary,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: radii.full,
+  },
+  samplePickedText: {
+    ...typography.micro,
+    color: colors.white,
+    fontWeight: '800',
+    fontSize: 11,
   },
 });
 
