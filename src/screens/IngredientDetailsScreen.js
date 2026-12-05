@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { colors, spacing, radii, shadows, typography } from '../styles/theme';
-import { getIngredientInfo } from '../services/IngredientKnowledgeBase';
+import AIService from '../services/AIService';
 import WikiService from '../services/WikiService';
 
 const getSafetyMeta = (safety) => {
@@ -134,8 +134,8 @@ const IngredientDetailsScreen = ({ route, navigation }) => {
       };
     }
 
-    // 1. Immediate local knowledge base lookup (non-blocking)
-    const localData = getIngredientInfo(cleanName, category);
+    // 1. Immediate unified ingredient classification lookup (guaranteed 100% parity with chips)
+    const localData = AIService.getIngredientDetails(cleanName, category);
     setInfo(localData);
 
     // 2. Async Wikipedia enrichment with unmount guard

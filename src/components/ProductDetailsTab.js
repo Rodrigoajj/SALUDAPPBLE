@@ -301,17 +301,39 @@ const ProductDetailsTab = ({ product }) => {
           iconColor={colors.status.warning}
         >
           <View style={styles.chipsWrap}>
-            {additives.map((additive, idx) => (
-              <TouchableOpacity
-                key={`${additive}-${idx}`}
-                style={styles.additiveChip}
-                activeOpacity={0.75}
-                onPress={() => openIngredient(additive)}
-              >
-                <Text style={styles.additiveChipText}>{additive}</Text>
-                <Icon name="chevron-right" size={12} color={colors.status.warning} />
-              </TouchableOpacity>
-            ))}
+            {additives.map((additive, idx) => {
+              const status = AIService.getIngredientStatus(additive, product.category);
+              const chipStyle =
+                status === 'bad'
+                  ? styles.chipBad
+                  : status === 'good'
+                    ? styles.chipGood
+                    : styles.additiveChip;
+              const textStyle =
+                status === 'bad'
+                  ? styles.chipTextBad
+                  : status === 'good'
+                    ? styles.chipTextGood
+                    : styles.additiveChipText;
+              const chevronColor =
+                status === 'bad'
+                  ? colors.status.error
+                  : status === 'good'
+                    ? colors.primaryDark
+                    : colors.status.warning;
+
+              return (
+                <TouchableOpacity
+                  key={`${additive}-${idx}`}
+                  style={[styles.additiveChip, chipStyle]}
+                  activeOpacity={0.75}
+                  onPress={() => openIngredient(additive)}
+                >
+                  <Text style={[styles.additiveChipText, textStyle]}>{additive}</Text>
+                  <Icon name="chevron-right" size={12} color={chevronColor} />
+                </TouchableOpacity>
+              );
+            })}
           </View>
         </Section>
       )}

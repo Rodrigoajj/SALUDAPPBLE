@@ -10,6 +10,7 @@
  * - Clean Wikipedia term resolution for Spanish articles
  */
 import VerifiedService from './VerifiedService';
+import { getIngredientInfo } from './IngredientKnowledgeBase';
 
 // =============================================================================
 // TEXT NORMALIZATION & ACCURATE MATCHING HELPERS
@@ -1695,31 +1696,28 @@ class AIService {
     }
 
     /**
-     * Collects critical ingredients cleanly (using accurate exception-aware rules)
-     * plus any concerning E-codes listed in `product.additives`.
+     * Collects critical ingredients cleanly using the single unified ingredient
+     * classification source of truth (`getIngredientStatus === 'bad'`), plus any
+     * concerning E-codes listed in `product.additives`.
      */
     findCriticalIngredients(product, category) {
         const ingredients = product?.details?.ingredients || product?.ingredients || [];
         const additives = product?.additives || [];
-        const isFoodLike = category === 'alimento' || category === 'bebida' || category === 'suplemento';
 
         const hits = [];
         for (const item of ingredients) {
             if (!item || typeof item !== 'string') continue;
-            const bad = isFoodLike ? isConcerningFoodIngredient(item) : isConcerningCosmeticIngredient(item);
-            if (bad) {
+            if (this.getIngredientStatus(item, category) === 'bad') {
                 hits.push(item.trim());
             }
         }
 
-        if (isFoodLike) {
-            for (const code of additives) {
-                if (!code || typeof code !== 'string') continue;
-                if (CONCERNING_ENUMBER_REGEX.test(normalizeText(code))) {
-                    const formatted = code.trim().toUpperCase();
-                    if (!hits.some((h) => normalizeText(h).includes(normalizeText(formatted)))) {
-                        hits.push(formatted);
-                    }
+        for (const code of additives) {
+            if (!code || typeof code !== 'string') continue;
+            if (this.getIngredientStatus(code, category) === 'bad') {
+                const formatted = code.trim().toUpperCase();
+                if (!hits.some((h) => normalizeText(h).includes(normalizeText(formatted)))) {
+                    hits.push(formatted);
                 }
             }
         }
@@ -2272,13 +2270,13 @@ class AIService {
     }
 
     /**
-     * Determines the safety status of a single ingredient using the same exception-aware rules.
+     * Evaluates an ingredient using rule-based classifiers only (used as fallback when
+     * an ingredient is not directly present in IngredientKnowledgeBase).
      * @param {string} ingredientName
      * @param {string} category
      * @returns {'good' | 'bad' | 'neutral'}
      */
-    getIngredientStatus(ingredientName, category) {
-        if (!ingredientName || typeof ingredientName !== 'string') return 'neutral';
+    evaluateIngredientByRules(ingredientName, category) {
         const norm = normalizeText(ingredientName);
         if (!norm) return 'neutral';
 
@@ -2290,8 +2288,7 @@ class AIService {
             return 'neutral';
         }
 
-        // Cosmetics / hygiene / general topical
-        // Benign exceptions checked explicitly before any risk checks
+        // Cosmetics / hygiene / general topical — benign exceptions always win first
         if (isFattyAlcohol(norm)) return 'good';
         if (isBenignCosmeticSodium(norm)) {
             if (
@@ -2307,6 +2304,92 @@ class AIService {
         if (isConcerningCosmeticIngredient(ingredientName)) return 'bad';
         if (isBeneficialCosmeticIngredient(ingredientName)) return 'good';
 
+        return 'neutral';
+    }
+
+    /**
+     * SINGLE SOURCE OF TRUTH for ingredient details AND safety classification.
+     * Both `getIngredientStatus()` (chips in ProductDetailsTab + Aditivos Críticos)
+     * and `IngredientDetailsScreen` MUST read from this method so chip color and
+     * detail screen classification can NEVER disagree.
+     *
+     * @param {string} ingredientName
+     * @param {string} [category='general']
+     * @returns {Object | null}
+     */
+    getIngredientDetails(ingredientName, category = 'general') {
+        if (!ingredientName || typeof ingredientName !== 'string') return null;
+        const rawTrimmed = ingredientName.trim();
+        if (!rawTrimmed) return null;
+
+        const norm = normalizeText(rawTrimmed);
+        const kbInfo = getIngredientInfo(rawTrimmed, category);
+        const isFoodLike = category === 'alimento' || category === 'bebida' || category === 'suplemento';
+
+        // 1. If the ingredient matched a curated entry in IngredientKnowledgeBase,
+        // its context-aware safety rating ('good' | 'neutral' | 'bad') is authoritative.
+        if (kbInfo && kbInfo.isKnown) {
+            // Double-guard benign topical exceptions (never allow cosmetic fatty alcohols or benign sodium salts to become 'bad')
+            if (!isFoodLike && kbInfo.safety === 'bad') {
+                if (isFattyAlcohol(norm)) {
+                    return { ...kbInfo, safety: 'good' };
+                }
+                if (isBenignCosmeticSodium(norm)) {
+                    return { ...kbInfo, safety: 'neutral' };
+                }
+            }
+            return kbInfo;
+        }
+
+        // 2. Not in KB: consult category-aware rule classifier and enrich the fallback card
+        // so that a green/red chip ALWAYS shows a matching green/red explanation on tap.
+        const ruleStatus = this.evaluateIngredientByRules(rawTrimmed, category);
+
+        if (ruleStatus === 'bad') {
+            return {
+                ...kbInfo,
+                safety: 'bad',
+                description: isFoodLike
+                    ? 'Componente identificado como aditivo, edulcorante sintético o ingrediente procesado de atención según las reglas de SaludAppble.'
+                    : 'Componente identificado como potencial irritante, conservante controversial o ingrediente de atención en cosmética e higiene.',
+                benefits: ['Función tecnológica, conservante o sensorial en la fórmula'],
+                risks: isFoodLike
+                    ? 'Conviene moderar o evitar su consumo frecuente, especialmente en productos ultraprocesados.'
+                    : 'Puede causar sensibilidad, resequedad o irritación, sobre todo en pieles reactivas o uso diario continuo.',
+            };
+        }
+
+        if (ruleStatus === 'good') {
+            return {
+                ...kbInfo,
+                safety: 'good',
+                description: isFoodLike
+                    ? 'Ingrediente reconocido con perfil nutricional favorable o de origen natural según las reglas de SaludAppble.'
+                    : 'Ingrediente cosmético reconocido como favorable, humectante o bien tolerado para el cuidado diario.',
+                benefits: [
+                    isFoodLike
+                        ? 'Aporte favorable o base limpia dentro de la fórmula del producto'
+                        : 'Perfil bien tolerado que apoya la hidratación o estabilidad de la fórmula',
+                ],
+                risks: 'Generalmente bien tolerado. Verifica siempre alergias o sensibilidades personales.',
+            };
+        }
+
+        return kbInfo;
+    }
+
+    /**
+     * Determines the chip safety status of a single ingredient strictly from
+     * `getIngredientDetails()` (guaranteed 100% parity with IngredientDetailsScreen).
+     * @param {string} ingredientName
+     * @param {string} [category='general']
+     * @returns {'good' | 'bad' | 'neutral'}
+     */
+    getIngredientStatus(ingredientName, category = 'general') {
+        const details = this.getIngredientDetails(ingredientName, category);
+        if (!details) return 'neutral';
+        if (details.safety === 'good') return 'good';
+        if (details.safety === 'bad') return 'bad';
         return 'neutral';
     }
 

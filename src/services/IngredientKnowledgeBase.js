@@ -1284,12 +1284,41 @@ const NORMALIZED_INDEX = Object.entries(IngredientKnowledgeBase).map(([key, entr
     return { key, entry, normKey, normAliases, allTerms };
 });
 
-// Exact lookup map for O(1) direct matches
+const GENERIC_REVERSE_STOPWORDS = new Set([
+    'acid', 'acido', 'oil', 'aceite', 'extract', 'extracto', 'powder', 'polvo',
+    'salt', 'sal', 'water', 'agua', 'gum', 'goma', 'syrup', 'jarabe', 'starch',
+    'almidon', 'flour', 'harina', 'oxide', 'oxido', 'chloride', 'cloruro',
+    'citrate', 'citrato', 'sodium', 'sodio', 'potassium', 'potasio', 'calcium',
+    'calcio', 'seed', 'semilla', 'leaf', 'hoja', 'root', 'raiz', 'fruit', 'fruta',
+    'butter', 'manteca', 'vitamin', 'vitamina', 'protein', 'proteina', 'natural',
+    'vegetal', 'mineral', 'organic', 'organico', 'pure', 'puro', 'blend', 'base',
+]);
+
+const isFoodLikeCategory = (category) =>
+    category === 'alimento' || category === 'bebida' || category === 'suplemento';
+
+const isCosmeticLikeCategory = (category) =>
+    category === 'higiene' || category === 'cosmetico';
+
+const applyContextualOverrides = (entry, rawKey, category) => {
+    if (!entry) return null;
+    if (rawKey === 'dioxido de titanio') {
+        if (isCosmeticLikeCategory(category)) {
+            return { ...entry, safety: 'good', isKnown: true };
+        }
+        if (isFoodLikeCategory(category)) {
+            return { ...entry, safety: 'bad', isKnown: true };
+        }
+    }
+    return { ...entry, isKnown: true };
+};
+
+// Exact lookup map for O(1) direct matches (stores { key, entry })
 const EXACT_LOOKUP = new Map();
 for (const item of NORMALIZED_INDEX) {
     for (const alias of item.allTerms) {
         if (!EXACT_LOOKUP.has(alias)) {
-            EXACT_LOOKUP.set(alias, item.entry);
+            EXACT_LOOKUP.set(alias, item);
         }
     }
 }
@@ -1308,17 +1337,60 @@ export const getIngredientInfo = (searchTerm, category = null) => {
         .replace(/\s+/g, ' ')
         .trim();
 
-    // 0. Context-sensitive disambiguation (e.g., BHA in cosmetics = Salicylic Acid vs food = BHA antioxidant)
-    if (term === 'bha' && (category === 'higiene' || category === 'cosmetico')) {
-        return IngredientKnowledgeBase['acido salicilico'];
+    const buildFallback = () => {
+        const displayName = rawTrimmed.charAt(0).toUpperCase() + rawTrimmed.slice(1);
+        const categoryLabel =
+            category === 'higiene' || category === 'cosmetico'
+                ? 'Componente Cosmético'
+                : category === 'suplemento'
+                    ? 'Componente de Suplemento'
+                    : category === 'medicamento'
+                        ? 'Componente Farmacéutico'
+                        : 'Ingrediente Identificado';
+
+        return {
+            name: displayName,
+            category: categoryLabel,
+            safety: 'unknown',
+            isKnown: false,
+            description: 'No contamos aún con una ficha detallada local para este ingrediente en nuestra base de datos. Revisa la sección de Wikipedia si está disponible o consulta la etiqueta completa.',
+            dosage: 'Según las indicaciones de la etiqueta del producto.',
+            benefits: ['Componente declarado en la fórmula del producto'],
+            risks: 'Sin alertas críticas registradas en nuestra base local. Verifica siempre alergias o sensibilidades personales.',
+            sources: 'Declarado en la etiqueta del producto.',
+        };
+    };
+
+    // 0. Context-sensitive disambiguation & safety exceptions before generic matching
+    if (
+        hasWordBoundary(term, 'sin azucar') ||
+        hasWordBoundary(term, 'sugar free') ||
+        hasWordBoundary(term, 'no sugar')
+    ) {
+        return buildFallback();
+    }
+
+    if (
+        hasWordBoundary(term, 'sulfato de magnesio') ||
+        hasWordBoundary(term, 'magnesium sulfate') ||
+        hasWordBoundary(termWithParens, 'sulfato de magnesio') ||
+        hasWordBoundary(termWithParens, 'magnesium sulfate')
+    ) {
+        return { ...IngredientKnowledgeBase['magnesio'], isKnown: true };
+    }
+
+    if (term === 'bha' && isCosmeticLikeCategory(category)) {
+        return { ...IngredientKnowledgeBase['acido salicilico'], isKnown: true };
     }
 
     // 1. Direct exact key or alias match
     if (EXACT_LOOKUP.has(term)) {
-        return EXACT_LOOKUP.get(term);
+        const matched = EXACT_LOOKUP.get(term);
+        return applyContextualOverrides(matched.entry, matched.key, category);
     }
     if (termWithParens !== term && EXACT_LOOKUP.has(termWithParens)) {
-        return EXACT_LOOKUP.get(termWithParens);
+        const matched = EXACT_LOOKUP.get(termWithParens);
+        return applyContextualOverrides(matched.entry, matched.key, category);
     }
 
     // 2. Require normalized term length >= 3 before any fuzzy/word-boundary matching
@@ -1328,7 +1400,7 @@ export const getIngredientInfo = (searchTerm, category = null) => {
         // 2a. Term contains a known key/alias at word boundaries — pick LONGEST match
         // (Ensures "sodium hyaluronate" -> "acido hialuronico" instead of "sodio",
         // and "cetearyl alcohol" -> "alcoholes grasos" instead of "alcohol denat")
-        let bestContainMatch = null;
+        let bestContainItem = null;
         let bestContainLen = 0;
 
         for (const item of NORMALIZED_INDEX) {
@@ -1338,20 +1410,20 @@ export const getIngredientInfo = (searchTerm, category = null) => {
                     if (candidate.length >= alias.length && hasWordBoundary(candidate, alias)) {
                         if (alias.length > bestContainLen) {
                             bestContainLen = alias.length;
-                            bestContainMatch = item.entry;
+                            bestContainItem = item;
                         }
                     }
                 }
             }
         }
 
-        if (bestContainMatch) {
-            return bestContainMatch;
+        if (bestContainItem) {
+            return applyContextualOverrides(bestContainItem.entry, bestContainItem.key, category);
         }
 
-        // 2b. Known key/alias contains the search term at word boundary (only if term >= 4 chars)
-        if (term.length >= 4) {
-            let bestReverseMatch = null;
+        // 2b. Known key/alias contains the search term at word boundary (only if term >= 4 chars & non-generic)
+        if (term.length >= 4 && !GENERIC_REVERSE_STOPWORDS.has(term)) {
+            let bestReverseItem = null;
             let bestReverseDiff = Infinity;
 
             for (const item of NORMALIZED_INDEX) {
@@ -1360,37 +1432,18 @@ export const getIngredientInfo = (searchTerm, category = null) => {
                         const diff = alias.length - term.length;
                         if (diff < bestReverseDiff) {
                             bestReverseDiff = diff;
-                            bestReverseMatch = item.entry;
+                            bestReverseItem = item;
                         }
                     }
                 }
             }
 
-            if (bestReverseMatch) {
-                return bestReverseMatch;
+            if (bestReverseItem) {
+                return applyContextualOverrides(bestReverseItem.entry, bestReverseItem.key, category);
             }
         }
     }
 
     // 3. Clean fallback for unknown ingredients
-    const displayName = rawTrimmed.charAt(0).toUpperCase() + rawTrimmed.slice(1);
-    const categoryLabel =
-        category === 'higiene' || category === 'cosmetico'
-            ? 'Componente Cosmético'
-            : category === 'suplemento'
-                ? 'Componente de Suplemento'
-                : category === 'medicamento'
-                    ? 'Componente Farmacéutico'
-                    : 'Ingrediente Identificado';
-
-    return {
-        name: displayName,
-        category: categoryLabel,
-        safety: 'unknown',
-        description: 'No contamos aún con una ficha detallada local para este ingrediente en nuestra base de datos. Revisa la sección de Wikipedia si está disponible o consulta la etiqueta completa.',
-        dosage: 'Según las indicaciones de la etiqueta del producto.',
-        benefits: ['Componente declarado en la fórmula del producto'],
-        risks: 'Sin alertas críticas registradas en nuestra base local. Verifica siempre alergias o sensibilidades personales.',
-        sources: 'Declarado en la etiqueta del producto.',
-    };
+    return buildFallback();
 };
