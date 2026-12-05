@@ -13,17 +13,23 @@ import {
   Linking,
   KeyboardAvoidingView,
   ScrollView,
+  AppState,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import { StatusBar } from 'expo-status-bar';
 import { Feather } from '@expo/vector-icons';
 import { colors, spacing, radii, shadows, typography } from '../styles/theme';
 
-const VIEWFINDER_WIDTH = 276;
-const VIEWFINDER_HEIGHT = 188;
+const VIEWFINDER_WIDTH = 272;
+const VIEWFINDER_HEIGHT = 184;
+const CORNER_SIZE = 30;
+const CORNER_THICKNESS = 4;
+const CORNER_RADIUS = 16;
 
 const BARCODE_TYPES = ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'code39'];
+const BARCODE_SCANNER_SETTINGS = { barcodeTypes: BARCODE_TYPES };
 
 const WEB_SAMPLE_BARCODES = [
   { label: 'Nutella 400g', code: '3017620422003', category: 'Alimento' },
@@ -35,7 +41,14 @@ const WEB_SAMPLE_BARCODES = [
 const ScanScreen = ({ navigation }) => {
   const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
-  const [permission, requestPermission] = useCameraPermissions();
+  const [permission, requestPermission, getPermission] = useCameraPermissions();
+
+  const [appState, setAppState] = useState(AppState.currentState || 'active');
+  const [cameraMountReady, setCameraMountReady] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraError, setCameraError] = useState(null);
+  const [cameraKey, setCameraKey] = useState(0);
+
   const [scanned, setScanned] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [manualModalVisible, setManualModalVisible] = useState(false);
@@ -43,18 +56,65 @@ const ScanScreen = ({ navigation }) => {
   const [manualError, setManualError] = useState('');
 
   const laserAnim = useRef(new Animated.Value(0)).current;
+  const isAppActive = appState === 'active';
+  const hasPermission = Boolean(permission?.granted);
 
+  // Track AppState so iOS permission dialog dismissal & Settings return refresh cleanly
+  useEffect(() => {
+    if (Platform.OS === 'web') return undefined;
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      setAppState(nextState);
+      if (nextState === 'active') {
+        getPermission?.();
+      }
+    });
+    return () => subscription.remove();
+  }, [getPermission]);
+
+  // Reset scanner state on focus and refresh permission status
   useFocusEffect(
     useCallback(() => {
       setScanned(false);
+      setCameraError(null);
+      if (Platform.OS !== 'web') {
+        getPermission?.();
+      }
       return () => {
         setTorchOn(false);
+        setCameraReady(false);
+        setCameraMountReady(false);
       };
-    }, [])
+    }, [getPermission])
   );
 
+  // Delay CameraView mount briefly after focus/permission/app-active so iOS finishes
+  // dismissing the system permission sheet & tab transition before starting AVCaptureSession.
   useEffect(() => {
-    if (Platform.OS === 'web' || !isFocused || !permission?.granted || scanned || manualModalVisible) {
+    if (Platform.OS === 'web') return undefined;
+    if (!isFocused || !hasPermission || !isAppActive) {
+      setCameraMountReady(false);
+      setCameraReady(false);
+      return undefined;
+    }
+
+    const timer = setTimeout(() => {
+      setCameraMountReady(true);
+    }, 180);
+
+    return () => clearTimeout(timer);
+  }, [isFocused, hasPermission, isAppActive, cameraKey]);
+
+  // Smooth animated laser loop
+  useEffect(() => {
+    if (
+      Platform.OS === 'web' ||
+      !isFocused ||
+      !hasPermission ||
+      !cameraMountReady ||
+      scanned ||
+      manualModalVisible ||
+      cameraError
+    ) {
       laserAnim.stopAnimation();
       return undefined;
     }
@@ -81,7 +141,27 @@ const ScanScreen = ({ navigation }) => {
     return () => {
       loop.stop();
     };
-  }, [isFocused, permission?.granted, scanned, manualModalVisible, laserAnim]);
+  }, [isFocused, hasPermission, cameraMountReady, scanned, manualModalVisible, cameraError, laserAnim]);
+
+  const handleRequestPermission = useCallback(async () => {
+    try {
+      const result = await requestPermission();
+      if (!result?.granted) {
+        await getPermission?.();
+      }
+    } catch (err) {
+      if (__DEV__) {
+        console.warn('[ScanScreen] requestPermission error:', err);
+      }
+    }
+  }, [requestPermission, getPermission]);
+
+  const handleRetryCamera = useCallback(() => {
+    setCameraError(null);
+    setCameraReady(false);
+    setCameraMountReady(false);
+    setCameraKey((prev) => prev + 1);
+  }, []);
 
   const navigateWithBarcode = useCallback(
     (rawBarcode) => {
@@ -104,6 +184,20 @@ const ScanScreen = ({ navigation }) => {
     [scanned, manualModalVisible, navigateWithBarcode]
   );
 
+  const handleCameraReady = useCallback(() => {
+    setCameraReady(true);
+    setCameraError(null);
+  }, []);
+
+  const handleCameraMountError = useCallback((event) => {
+    const message = event?.message || 'No se pudo iniciar la cámara en este dispositivo.';
+    if (__DEV__) {
+      console.warn('[ScanScreen] Camera mount error:', message);
+    }
+    setCameraReady(false);
+    setCameraError(message);
+  }, []);
+
   const handleManualSubmit = () => {
     const clean = manualCode.replace(/\s+/g, '');
     if (clean.length < 4) {
@@ -118,6 +212,7 @@ const ScanScreen = ({ navigation }) => {
 
   const openManualModal = () => {
     setManualError('');
+    setTorchOn(false);
     setManualModalVisible(true);
   };
 
@@ -283,7 +378,7 @@ const ScanScreen = ({ navigation }) => {
   }
 
   // Permission denied / not yet granted
-  if (!permission.granted) {
+  if (!hasPermission) {
     const permanentlyDenied = permission.canAskAgain === false;
     return (
       <SafeAreaView style={styles.permissionSafeContainer}>
@@ -308,7 +403,7 @@ const ScanScreen = ({ navigation }) => {
           ) : (
             <TouchableOpacity
               style={styles.permissionPrimaryBtn}
-              onPress={requestPermission}
+              onPress={handleRequestPermission}
               activeOpacity={0.85}
             >
               <Feather name="camera" size={17} color={colors.white} />
@@ -332,94 +427,136 @@ const ScanScreen = ({ navigation }) => {
 
   const laserTranslateY = laserAnim.interpolate({
     inputRange: [0, 1],
-    outputRange: [10, VIEWFINDER_HEIGHT - 14],
+    outputRange: [12, VIEWFINDER_HEIGHT - 16],
   });
+
+  const shouldRenderCamera = isFocused && hasPermission && isAppActive && cameraMountReady;
 
   return (
     <View style={styles.cameraContainer}>
-      {isFocused && (
+      {isFocused && <StatusBar style="light" />}
+
+      {/* Full-bleed in-flow CameraView so Yoga always provides exact non-zero bounds on iOS Fabric */}
+      {shouldRenderCamera ? (
         <CameraView
-          style={StyleSheet.absoluteFillObject}
+          key={`camera-${cameraKey}`}
+          style={styles.camera}
           facing="back"
+          mode="picture"
+          active={isFocused && isAppActive && !manualModalVisible}
           enableTorch={torchOn}
-          barcodeScannerSettings={{ barcodeTypes: BARCODE_TYPES }}
+          barcodeScannerSettings={BARCODE_SCANNER_SETTINGS}
           onBarcodeScanned={scanned || manualModalVisible ? undefined : handleBarCodeScanned}
+          onCameraReady={handleCameraReady}
+          onMountError={handleCameraMountError}
         />
+      ) : (
+        <View style={styles.cameraPlaceholder} />
       )}
 
-      {/* Dark scrim around viewfinder */}
-      <View style={styles.scrimOverlay} pointerEvents="none">
-        <View style={styles.scrimTop} />
-        <View style={styles.scrimMiddleRow}>
-          <View style={styles.scrimSide} />
-          <View style={styles.viewfinderWindow}>
-            {/* Four emerald corner brackets */}
-            <View style={[styles.corner, styles.cornerTL]} />
-            <View style={[styles.corner, styles.cornerTR]} />
-            <View style={[styles.corner, styles.cornerBL]} />
-            <View style={[styles.corner, styles.cornerBR]} />
-
-            {/* Smooth animated laser */}
-            {!scanned && !manualModalVisible && (
-              <Animated.View
-                style={[
-                  styles.scanLaser,
-                  { transform: [{ translateY: laserTranslateY }] },
-                ]}
-              />
-            )}
-          </View>
-          <View style={styles.scrimSide} />
-        </View>
-        <View style={styles.scrimBottom} />
-      </View>
-
-      {/* Top Controls */}
-      <View style={[styles.topControls, { paddingTop: Math.max(insets.top + 10, 20) }]}>
-        <TouchableOpacity
-          style={[styles.controlPill, torchOn && styles.controlPillActive]}
-          onPress={() => setTorchOn((prev) => !prev)}
-          activeOpacity={0.8}
-        >
-          <Feather
-            name={torchOn ? 'zap' : 'zap-off'}
-            size={16}
-            color={torchOn ? colors.premium.dark : colors.white}
-          />
-          <Text style={[styles.controlPillText, torchOn && styles.controlPillTextActive]}>
-            {torchOn ? 'Linterna ON' : 'Linterna'}
-          </Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.controlPill}
-          onPress={openManualModal}
-          activeOpacity={0.8}
-        >
-          <Feather name="edit-3" size={16} color={colors.white} />
-          <Text style={styles.controlPillText}>Código manual</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Bottom Helpful Pill */}
-      <View style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom + 18, 28) }]}>
-        {scanned ? (
+      {/* Clean full-screen HUD overlay (no abutting semi-transparent boxes / no Retina seams) */}
+      <View style={styles.hudOverlay} pointerEvents="box-none">
+        {/* Top Controls */}
+        <View style={[styles.topBar, { paddingTop: Math.max(insets.top + 12, 20) }]}>
           <TouchableOpacity
-            style={styles.resetPill}
-            onPress={() => setScanned(false)}
-            activeOpacity={0.85}
+            style={[styles.controlPill, torchOn && styles.controlPillActive]}
+            onPress={() => setTorchOn((prev) => !prev)}
+            activeOpacity={0.8}
           >
-            <Feather name="refresh-cw" size={15} color={colors.white} />
-            <Text style={styles.bottomPillText}>Escanear otro producto</Text>
-          </TouchableOpacity>
-        ) : (
-          <View style={styles.bottomPill}>
-            <Feather name="maximize" size={15} color={colors.primarySoft} />
-            <Text style={styles.bottomPillText}>
-              Centra el código de barras dentro del marco
+            <Feather
+              name={torchOn ? 'zap' : 'zap-off'}
+              size={16}
+              color={torchOn ? colors.premium.dark : colors.white}
+            />
+            <Text style={[styles.controlPillText, torchOn && styles.controlPillTextActive]}>
+              {torchOn ? 'Linterna ON' : 'Linterna'}
             </Text>
-          </View>
-        )}
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.controlPill}
+            onPress={openManualModal}
+            activeOpacity={0.8}
+          >
+            <Feather name="edit-3" size={16} color={colors.white} />
+            <Text style={styles.controlPillText}>Código manual</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* Center Reticle or Error / Loading state */}
+        <View style={styles.centerStage} pointerEvents="box-none">
+          {cameraError ? (
+            <View style={styles.cameraErrorCard}>
+              <Feather name="alert-circle" size={28} color={colors.status.warning} />
+              <Text style={styles.cameraErrorTitle}>No pudimos activar la cámara</Text>
+              <Text style={styles.cameraErrorText}>{cameraError}</Text>
+              <TouchableOpacity
+                style={styles.retryCameraBtn}
+                onPress={handleRetryCamera}
+                activeOpacity={0.85}
+              >
+                <Feather name="refresh-cw" size={15} color={colors.white} />
+                <Text style={styles.retryCameraText}>Reintentar cámara</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.fallbackManualBtn}
+                onPress={openManualModal}
+                activeOpacity={0.8}
+              >
+                <Text style={styles.fallbackManualText}>Ingresar código manualmente</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={styles.reticleContainer} pointerEvents="none">
+              <View style={styles.reticleFrame}>
+                {/* Four aligned emerald corner brackets */}
+                <View style={[styles.corner, styles.cornerTL]} />
+                <View style={[styles.corner, styles.cornerTR]} />
+                <View style={[styles.corner, styles.cornerBL]} />
+                <View style={[styles.corner, styles.cornerBR]} />
+
+                {/* Loading indicator while native camera warms up */}
+                {!cameraReady ? (
+                  <View style={styles.cameraWarmupWrap}>
+                    <ActivityIndicator size="small" color="#4ADE80" />
+                    <Text style={styles.cameraWarmupText}>Iniciando cámara...</Text>
+                  </View>
+                ) : (
+                  !scanned &&
+                  !manualModalVisible && (
+                    <Animated.View
+                      style={[
+                        styles.scanLaser,
+                        { transform: [{ translateY: laserTranslateY }] },
+                      ]}
+                    />
+                  )
+                )}
+              </View>
+            </View>
+          )}
+        </View>
+
+        {/* Bottom Status Pill (tab bar already consumes bottom safe area) */}
+        <View style={styles.bottomBar}>
+          {scanned ? (
+            <TouchableOpacity
+              style={styles.resetPill}
+              onPress={() => setScanned(false)}
+              activeOpacity={0.85}
+            >
+              <Feather name="refresh-cw" size={15} color={colors.white} />
+              <Text style={styles.bottomPillText}>Escanear otro producto</Text>
+            </TouchableOpacity>
+          ) : (
+            <View style={styles.bottomPill}>
+              <Feather name="maximize" size={15} color={colors.primaryLight} />
+              <Text style={styles.bottomPillText} numberOfLines={2}>
+                Apunta al código de barras dentro del marco
+              </Text>
+            </View>
+          )}
+        </View>
       </View>
 
       {renderManualModal()}
@@ -427,92 +564,31 @@ const ScanScreen = ({ navigation }) => {
   );
 };
 
-const CORNER_SIZE = 28;
-const CORNER_THICKNESS = 4;
-
 const styles = StyleSheet.create({
   cameraContainer: {
     flex: 1,
-    backgroundColor: '#020617',
+    backgroundColor: '#000000',
   },
-  scrimOverlay: {
+  camera: {
+    flex: 1,
+    width: '100%',
+    height: '100%',
+  },
+  cameraPlaceholder: {
+    flex: 1,
+    backgroundColor: '#000000',
+  },
+  hudOverlay: {
     ...StyleSheet.absoluteFillObject,
+    justifyContent: 'space-between',
   },
-  scrimTop: {
-    flex: 1,
-    backgroundColor: 'rgba(15, 23, 42, 0.62)',
-  },
-  scrimMiddleRow: {
-    flexDirection: 'row',
-    height: VIEWFINDER_HEIGHT,
-  },
-  scrimSide: {
-    flex: 1,
-    backgroundColor: 'rgba(15, 23, 42, 0.62)',
-  },
-  viewfinderWindow: {
-    width: VIEWFINDER_WIDTH,
-    height: VIEWFINDER_HEIGHT,
-    backgroundColor: 'transparent',
-    overflow: 'hidden',
-  },
-  scrimBottom: {
-    flex: 1.15,
-    backgroundColor: 'rgba(15, 23, 42, 0.62)',
-  },
-  corner: {
-    position: 'absolute',
-    width: CORNER_SIZE,
-    height: CORNER_SIZE,
-    borderColor: colors.primary,
-  },
-  cornerTL: {
-    top: 0,
-    left: 0,
-    borderTopWidth: CORNER_THICKNESS,
-    borderLeftWidth: CORNER_THICKNESS,
-    borderTopLeftRadius: 12,
-  },
-  cornerTR: {
-    top: 0,
-    right: 0,
-    borderTopWidth: CORNER_THICKNESS,
-    borderRightWidth: CORNER_THICKNESS,
-    borderTopRightRadius: 12,
-  },
-  cornerBL: {
-    bottom: 0,
-    left: 0,
-    borderBottomWidth: CORNER_THICKNESS,
-    borderLeftWidth: CORNER_THICKNESS,
-    borderBottomLeftRadius: 12,
-  },
-  cornerBR: {
-    bottom: 0,
-    right: 0,
-    borderBottomWidth: CORNER_THICKNESS,
-    borderRightWidth: CORNER_THICKNESS,
-    borderBottomRightRadius: 12,
-  },
-  scanLaser: {
-    height: 2.5,
-    marginHorizontal: 14,
-    borderRadius: radii.full,
-    backgroundColor: '#4ADE80',
-    shadowColor: '#4ADE80',
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.95,
-    shadowRadius: 6,
-  },
-  topControls: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
+  topBar: {
     flexDirection: 'row',
     justifyContent: 'space-between',
+    alignItems: 'center',
     paddingHorizontal: spacing.md,
-    gap: 10,
+    paddingBottom: spacing.md,
+    backgroundColor: 'rgba(2, 6, 23, 0.42)',
   },
   controlPill: {
     flexDirection: 'row',
@@ -523,7 +599,7 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: radii.full,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderColor: 'rgba(255, 255, 255, 0.22)',
   },
   controlPillActive: {
     backgroundColor: colors.primarySoft,
@@ -538,24 +614,144 @@ const styles = StyleSheet.create({
   controlPillTextActive: {
     color: colors.premium.dark,
   },
-  bottomBar: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
+  centerStage: {
+    flex: 1,
+    justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: spacing.lg,
+  },
+  reticleContainer: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  reticleFrame: {
+    width: VIEWFINDER_WIDTH,
+    height: VIEWFINDER_HEIGHT,
+    borderRadius: CORNER_RADIUS,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.32)',
+    backgroundColor: 'rgba(2, 6, 23, 0.14)',
+  },
+  corner: {
+    position: 'absolute',
+    width: CORNER_SIZE,
+    height: CORNER_SIZE,
+    borderColor: '#4ADE80',
+  },
+  cornerTL: {
+    top: -2,
+    left: -2,
+    borderTopWidth: CORNER_THICKNESS,
+    borderLeftWidth: CORNER_THICKNESS,
+    borderTopLeftRadius: CORNER_RADIUS,
+  },
+  cornerTR: {
+    top: -2,
+    right: -2,
+    borderTopWidth: CORNER_THICKNESS,
+    borderRightWidth: CORNER_THICKNESS,
+    borderTopRightRadius: CORNER_RADIUS,
+  },
+  cornerBL: {
+    bottom: -2,
+    left: -2,
+    borderBottomWidth: CORNER_THICKNESS,
+    borderLeftWidth: CORNER_THICKNESS,
+    borderBottomLeftRadius: CORNER_RADIUS,
+  },
+  cornerBR: {
+    bottom: -2,
+    right: -2,
+    borderBottomWidth: CORNER_THICKNESS,
+    borderRightWidth: CORNER_THICKNESS,
+    borderBottomRightRadius: CORNER_RADIUS,
+  },
+  scanLaser: {
+    height: 2.5,
+    marginHorizontal: 14,
+    borderRadius: radii.full,
+    backgroundColor: '#4ADE80',
+    shadowColor: '#4ADE80',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.9,
+    shadowRadius: 6,
+  },
+  cameraWarmupWrap: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 8,
+  },
+  cameraWarmupText: {
+    ...typography.caption,
+    color: 'rgba(255, 255, 255, 0.85)',
+    fontWeight: '600',
+  },
+  cameraErrorCard: {
+    width: '100%',
+    maxWidth: 320,
+    backgroundColor: 'rgba(15, 23, 42, 0.92)',
+    borderRadius: radii.lg,
+    padding: spacing.lg,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+  },
+  cameraErrorTitle: {
+    ...typography.h3,
+    color: colors.white,
+    marginTop: spacing.sm,
+    textAlign: 'center',
+  },
+  cameraErrorText: {
+    ...typography.caption,
+    color: 'rgba(255, 255, 255, 0.78)',
+    textAlign: 'center',
+    marginTop: 6,
+    marginBottom: spacing.md,
+  },
+  retryCameraBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: colors.primary,
+    paddingHorizontal: 20,
+    paddingVertical: 11,
+    borderRadius: radii.md,
+    width: '100%',
+  },
+  retryCameraText: {
+    ...typography.bodyBold,
+    color: colors.white,
+    fontSize: 14,
+  },
+  fallbackManualBtn: {
+    marginTop: spacing.sm,
+    paddingVertical: 8,
+  },
+  fallbackManualText: {
+    ...typography.caption,
+    color: colors.primaryLight,
+    fontWeight: '600',
+  },
+  bottomBar: {
+    alignItems: 'center',
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    backgroundColor: 'rgba(2, 6, 23, 0.42)',
   },
   bottomPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    backgroundColor: 'rgba(15, 23, 42, 0.78)',
-    paddingHorizontal: 18,
-    paddingVertical: 12,
+    maxWidth: '100%',
+    backgroundColor: 'rgba(15, 23, 42, 0.82)',
+    paddingHorizontal: 16,
+    paddingVertical: 11,
     borderRadius: radii.full,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderColor: 'rgba(255, 255, 255, 0.16)',
   },
   resetPill: {
     flexDirection: 'row',
@@ -571,6 +767,7 @@ const styles = StyleSheet.create({
     color: colors.white,
     fontWeight: '600',
     fontSize: 13,
+    flexShrink: 1,
   },
   // Modal styles
   modalBackdrop: {
