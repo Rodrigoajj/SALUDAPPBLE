@@ -3,19 +3,20 @@ import {
   View,
   Text,
   StyleSheet,
-  ActivityIndicator,
-  Image,
-  TouchableOpacity,
   ScrollView,
   Share,
+  Animated,
+  Platform,
 } from 'react-native';
 import Icon from '@expo/vector-icons/Feather';
 import { colors, spacing, radii, shadows, typography } from '../styles/theme';
 import { useApp } from '../context/AppContext';
 import ProductService from '../services/ProductService';
 import VerifiedService from '../services/VerifiedService';
+import ProductArtwork from '../components/ProductArtwork';
 import ProductDetailsTab from '../components/ProductDetailsTab';
 import AIAnalysisTab from '../components/AIAnalysisTab';
+import { useResponsive, PressableScale, SkeletonBox } from '../utils/responsive';
 
 const CATEGORY_LABELS = {
   alimento: 'Alimento',
@@ -25,16 +26,6 @@ const CATEGORY_LABELS = {
   cosmetico: 'Cosmético',
   medicamento: 'Medicamento',
   general: 'Producto',
-};
-
-const CATEGORY_ICONS = {
-  alimento: 'coffee',
-  bebida: 'coffee',
-  suplemento: 'zap',
-  higiene: 'droplet',
-  cosmetico: 'sun',
-  medicamento: 'thermometer',
-  general: 'package',
 };
 
 const NUTRISCORE_COLORS = {
@@ -55,7 +46,7 @@ const NOVA_META = {
 const TABS = [
   { key: 'health', title: 'Salud', icon: 'heart' },
   { key: 'details', title: 'Detalles', icon: 'list' },
-  { key: 'analysis', title: 'Análisis IA', icon: 'cpu' },
+  { key: 'analysis', title: 'IA', icon: 'cpu' },
 ];
 
 const getStatusMeta = (status) => {
@@ -63,7 +54,6 @@ const getStatusMeta = (status) => {
     case 'good':
       return {
         label: 'Recomendado',
-        subtitle: 'Buen perfil para consumo habitual',
         color: colors.status.success,
         bg: colors.status.successBg,
         icon: 'check-circle',
@@ -71,7 +61,6 @@ const getStatusMeta = (status) => {
     case 'regular':
       return {
         label: 'Uso moderado',
-        subtitle: 'Apto con moderación según tu perfil',
         color: colors.status.warning,
         bg: colors.status.warningBg,
         icon: 'alert-circle',
@@ -79,15 +68,13 @@ const getStatusMeta = (status) => {
     case 'bad':
       return {
         label: 'No recomendado',
-        subtitle: 'Presenta componentes o niveles de atención',
         color: colors.status.error,
         bg: colors.status.errorBg,
         icon: 'alert-triangle',
       };
     default:
       return {
-        label: 'Evaluación pendiente',
-        subtitle: 'Información nutricional o de fórmula limitada',
+        label: 'Sin evaluar',
         color: colors.text.secondary,
         bg: colors.surfaceAlt,
         icon: 'help-circle',
@@ -106,27 +93,38 @@ const parseSealLabel = (seal) => {
 const ProductDetailsScreen = ({ route, navigation }) => {
   const { barcode, initialProduct } = route?.params || {};
   const { userProfile } = useApp();
+  const { isCompact, horizontalPadding, containerStyle } = useResponsive();
 
   const [loading, setLoading] = useState(true);
   const [product, setProduct] = useState(null);
-  const [errorState, setErrorState] = useState(null); // { type: 'network'|'not_found'|'invalid'|'generic', message: string }
+  const [errorState, setErrorState] = useState(null);
   const [activeTab, setActiveTab] = useState('health');
   const [isVerified, setIsVerified] = useState(false);
   const [isFav, setIsFav] = useState(false);
-  const [imageError, setImageError] = useState(false);
+  const [segmentTrackWidth, setSegmentTrackWidth] = useState(0);
 
   const profileKey = JSON.stringify(userProfile || {});
   const productRef = useRef(null);
   const lastEvaluatedRef = useRef({ id: null, profileKey: null });
   const loadSeqRef = useRef(0);
+  const tabAnim = useRef(new Animated.Value(0)).current;
 
   const resolvedBarcode = barcode || initialProduct?.barcode || initialProduct?.id || null;
+  const activeTabIndex = Math.max(0, TABS.findIndex((t) => t.key === activeTab));
+
+  useEffect(() => {
+    Animated.spring(tabAnim, {
+      toValue: activeTabIndex,
+      useNativeDriver: Platform.OS !== 'web',
+      tension: 280,
+      friction: 26,
+    }).start();
+  }, [activeTabIndex, tabAnim]);
 
   const loadProduct = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setErrorState(null);
-    setImageError(false);
 
     try {
       let data = null;
@@ -143,7 +141,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
         if (seq !== loadSeqRef.current) return;
         setErrorState({
           type: 'invalid',
-          message: 'El código de barras recibido no es válido.',
+          message: 'Código de barras inválido.',
         });
         setProduct(null);
         productRef.current = null;
@@ -156,8 +154,8 @@ const ProductDetailsScreen = ({ route, navigation }) => {
         setErrorState({
           type: 'not_found',
           message: resolvedBarcode
-            ? `No encontramos el código ${resolvedBarcode} en nuestras bases públicas de productos.`
-            : 'No encontramos información para este producto.',
+            ? `Sin resultados para el código ${resolvedBarcode}.`
+            : 'Producto no encontrado.',
         });
         setProduct(null);
         productRef.current = null;
@@ -168,7 +166,11 @@ const ProductDetailsScreen = ({ route, navigation }) => {
       lastEvaluatedRef.current = { id: data.id || resolvedBarcode, profileKey };
       setProduct(data);
 
-      const verifiedValues = VerifiedService.checkVerification(data.brand, data.name);
+      const verifiedValues = VerifiedService.checkVerification(
+        data.brand,
+        data.name,
+        data.barcode || data.id
+      );
       setIsVerified(!!verifiedValues || data.source === 'SaludAppble Verified');
 
       try {
@@ -187,8 +189,8 @@ const ProductDetailsScreen = ({ route, navigation }) => {
       setErrorState({
         type: isNetwork ? 'network' : 'generic',
         message: isNetwork
-          ? 'No pudimos conectarnos a las bases de datos. Verifica tu conexión a internet e inténtalo nuevamente.'
-          : 'Ocurrió un problema inesperado al analizar este producto.',
+          ? 'Revisa tu conexión e inténtalo nuevamente.'
+          : 'No pudimos analizar este producto.',
       });
       setProduct(null);
       productRef.current = null;
@@ -200,7 +202,6 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolvedBarcode, initialProduct]);
 
-  // Reset tab and load product when barcode/initialProduct changes
   useEffect(() => {
     setActiveTab('health');
     loadProduct();
@@ -210,7 +211,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     };
   }, [loadProduct]);
 
-  // Smoothly re-evaluate without full loading flash if userProfile changes while viewing
+  // Smoothly re-evaluate without loading flash if Health Profile changes while viewing
   useEffect(() => {
     const current = productRef.current;
     if (!current || loading) return;
@@ -235,7 +236,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
           }
         }
       } catch (_err) {
-        // Keep current evaluation visible if re-evaluation fails
+        // Keep current evaluation visible
       }
     };
 
@@ -263,14 +264,14 @@ const ProductDetailsScreen = ({ route, navigation }) => {
       typeof assessment?.score === 'number' ? ` (${assessment.score}/5)` : '';
     const sealsPart =
       assessment?.seals?.length > 0
-        ? `\nSellos: ${assessment.seals.map((s) => s.label).join(', ')}`
-        : '';
+        ? `Sellos: ${assessment.seals.map((s) => s.label).join(', ')}`
+        : null;
 
     const message = [
       `${product.name}${product.brand ? ` — ${product.brand}` : ''}`,
-      `Evaluación: ${statusMeta.label}${scorePart}`,
-      sealsPart ? sealsPart.trim() : null,
-      'Analizado con SaludAppble',
+      `${statusMeta.label}${scorePart}`,
+      sealsPart,
+      'SaludAppble',
     ]
       .filter(Boolean)
       .join('\n');
@@ -281,11 +282,10 @@ const ProductDetailsScreen = ({ route, navigation }) => {
         message,
       });
     } catch (_err) {
-      // User dismissed or share unavailable
+      // Dismissed or unavailable
     }
   }, [product]);
 
-  // Configure native header right action buttons
   useEffect(() => {
     if (!product) {
       navigation.setOptions({ headerRight: undefined });
@@ -295,8 +295,9 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     navigation.setOptions({
       headerRight: () => (
         <View style={styles.headerActions}>
-          <TouchableOpacity
+          <PressableScale
             onPress={handleToggleFavorite}
+            scaleTo={0.9}
             style={[styles.headerActionBtn, isFav && styles.headerActionBtnFav]}
             accessibilityRole="button"
             accessibilityLabel={isFav ? 'Quitar de favoritos' : 'Guardar en favoritos'}
@@ -307,16 +308,17 @@ const ProductDetailsScreen = ({ route, navigation }) => {
               size={18}
               color={isFav ? colors.status.error : colors.text.secondary}
             />
-          </TouchableOpacity>
-          <TouchableOpacity
+          </PressableScale>
+          <PressableScale
             onPress={handleShare}
+            scaleTo={0.9}
             style={styles.headerActionBtn}
             accessibilityRole="button"
             accessibilityLabel="Compartir producto"
             hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
           >
             <Icon name="share-2" size={18} color={colors.text.secondary} />
-          </TouchableOpacity>
+          </PressableScale>
         </View>
       ),
     });
@@ -332,11 +334,103 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     }
   };
 
+  const renderLoadingSkeleton = () => {
+    const artSize = isCompact ? 76 : 88;
+    return (
+      <View style={styles.container}>
+        <View style={styles.heroSurface}>
+          <View style={[containerStyle, { paddingHorizontal: horizontalPadding }]}>
+            <View style={styles.heroRow}>
+              <SkeletonBox width={artSize} height={artSize} borderRadius={radii.lg} />
+              <View style={styles.headerContent}>
+                <SkeletonBox width="85%" height={20} borderRadius={radii.sm} />
+                <SkeletonBox
+                  width="55%"
+                  height={14}
+                  borderRadius={radii.sm}
+                  style={{ marginTop: 8 }}
+                />
+                <View style={styles.skeletonPillsRow}>
+                  <SkeletonBox width={72} height={22} borderRadius={radii.full} />
+                  <SkeletonBox width={64} height={22} borderRadius={radii.full} />
+                </View>
+              </View>
+            </View>
+          </View>
+        </View>
+
+        <View
+          style={[
+            styles.skeletonBody,
+            containerStyle,
+            { paddingHorizontal: horizontalPadding },
+          ]}
+        >
+          <View style={styles.skeletonSegmentShell}>
+            <SkeletonBox width="31%" height={34} borderRadius={radii.full} />
+            <SkeletonBox width="31%" height={34} borderRadius={radii.full} />
+            <SkeletonBox width="31%" height={34} borderRadius={radii.full} />
+          </View>
+
+          <View style={styles.skeletonCard}>
+            <View style={styles.skeletonRowBetween}>
+              <SkeletonBox width="48%" height={20} borderRadius={radii.sm} />
+              <SkeletonBox width={46} height={24} borderRadius={radii.sm} />
+            </View>
+            <SkeletonBox
+              width="100%"
+              height={8}
+              borderRadius={radii.full}
+              style={{ marginTop: spacing.md }}
+            />
+          </View>
+
+          <View style={styles.skeletonCard}>
+            <View style={styles.skeletonRowBetween}>
+              <SkeletonBox width="42%" height={16} borderRadius={radii.sm} />
+              <SkeletonBox width={76} height={14} borderRadius={radii.full} />
+            </View>
+            <SkeletonBox
+              width="95%"
+              height={13}
+              borderRadius={radii.sm}
+              style={{ marginTop: 12 }}
+            />
+            <SkeletonBox
+              width="72%"
+              height={13}
+              borderRadius={radii.sm}
+              style={{ marginTop: 8 }}
+            />
+          </View>
+
+          <View style={styles.skeletonCard}>
+            <View style={styles.skeletonRowBetween}>
+              <SkeletonBox width="38%" height={16} borderRadius={radii.sm} />
+              <SkeletonBox width={76} height={14} borderRadius={radii.full} />
+            </View>
+            <SkeletonBox
+              width="88%"
+              height={13}
+              borderRadius={radii.sm}
+              style={{ marginTop: 12 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  };
+
   const renderHealthAssessment = () => {
     const assessment = product?.healthAssessment || {};
     const statusMeta = getStatusMeta(assessment.status);
     const hasScore = typeof assessment.score === 'number' && !Number.isNaN(assessment.score);
-    const personalAlerts = Array.isArray(assessment.personalAlerts) ? assessment.personalAlerts : [];
+    const clampedScore = hasScore ? Math.max(0, Math.min(5, assessment.score)) : 0;
+    const scorePercent = hasScore ? Math.max(6, Math.round((clampedScore / 5) * 100)) : 0;
+
+    const personalAlerts = Array.isArray(assessment.personalAlerts)
+      ? assessment.personalAlerts
+      : [];
     const hasHighAlert = personalAlerts.some((a) => a.severity === 'high');
     const groups = Array.isArray(assessment.groups) ? assessment.groups : [];
     const warnings = Array.isArray(assessment.warnings) ? assessment.warnings : [];
@@ -344,54 +438,56 @@ const ProductDetailsScreen = ({ route, navigation }) => {
       ? assessment.contraindications
       : [];
 
+    const combinedAlerts = [
+      ...warnings.map((text) => ({ text, tone: 'error' })),
+      ...contraindications.map((text) => ({ text, tone: 'warning' })),
+    ];
+
     return (
       <ScrollView
         style={styles.contentContainer}
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          containerStyle,
+          { paddingHorizontal: horizontalPadding },
+        ]}
         showsVerticalScrollIndicator={false}
       >
-        {/* Prominent Traffic-Light Score Banner */}
-        <View style={[styles.scoreBanner, { backgroundColor: statusMeta.color }]}>
-          <View style={styles.scoreBannerLeft}>
-            <View style={styles.trafficDots}>
-              <View
-                style={[
-                  styles.trafficDot,
-                  assessment.status === 'good' && styles.trafficDotActive,
-                ]}
-              />
-              <View
-                style={[
-                  styles.trafficDot,
-                  assessment.status === 'regular' && styles.trafficDotActive,
-                ]}
-              />
-              <View
-                style={[
-                  styles.trafficDot,
-                  assessment.status === 'bad' && styles.trafficDotActive,
-                ]}
-              />
+        {/* Visual Score Gauge / Progress Bar Card */}
+        <View style={styles.scoreCard}>
+          <View style={styles.scoreCardTop}>
+            <View style={styles.scoreVerdictRow}>
+              <View style={[styles.scoreIconCircle, { backgroundColor: statusMeta.bg }]}>
+                <Icon name={statusMeta.icon} size={20} color={statusMeta.color} />
+              </View>
+              <Text style={styles.scoreVerdictLabel} numberOfLines={1}>
+                {statusMeta.label}
+              </Text>
             </View>
-            <View style={styles.statusTitleRow}>
-              <Icon name={statusMeta.icon} size={20} color={colors.white} />
-              <Text style={styles.statusHeaderText}>{statusMeta.label}</Text>
-            </View>
-            <Text style={styles.statusSubtitleText}>{statusMeta.subtitle}</Text>
+
+            {hasScore && (
+              <View style={styles.scoreValueWrap}>
+                <Text style={[styles.scoreValueNum, { color: statusMeta.color }]}>
+                  {assessment.score}
+                </Text>
+                <Text style={styles.scoreValueMax}>/5</Text>
+              </View>
+            )}
           </View>
 
           {hasScore && (
-            <View style={styles.scoreBadge}>
-              <Text style={[styles.scoreBadgeValue, { color: statusMeta.color }]}>
-                {assessment.score}
-                <Text style={styles.scoreBadgeMax}>/5</Text>
-              </Text>
-              <Text style={styles.scoreBadgeCaption}>PUNTAJE</Text>
+            <View style={styles.scoreTrack}>
+              <View
+                style={[
+                  styles.scoreFill,
+                  { width: `${scorePercent}%`, backgroundColor: statusMeta.color },
+                ]}
+              />
             </View>
           )}
         </View>
 
-        {/* Alertas para tu Perfil */}
+        {/* Alertas de tu perfil (only when present) */}
         {personalAlerts.length > 0 && (
           <View
             style={[
@@ -403,7 +499,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
               <View style={styles.personalAlertsTitleWrap}>
                 <Icon
                   name="alert-octagon"
-                  size={20}
+                  size={17}
                   color={hasHighAlert ? colors.status.error : colors.status.warning}
                 />
                 <Text
@@ -412,15 +508,17 @@ const ProductDetailsScreen = ({ route, navigation }) => {
                     { color: hasHighAlert ? colors.status.error : colors.status.warning },
                   ]}
                 >
-                  Alertas para tu Perfil
+                  Alertas de tu perfil
                 </Text>
               </View>
-              <TouchableOpacity
+              <PressableScale
                 onPress={() => navigation.navigate('Settings')}
-                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                accessibilityRole="button"
+                accessibilityLabel="Ajustar perfil"
               >
                 <Text style={styles.adjustProfileLink}>Ajustar</Text>
-              </TouchableOpacity>
+              </PressableScale>
             </View>
 
             {personalAlerts.map((alert, idx) => {
@@ -461,8 +559,11 @@ const ProductDetailsScreen = ({ route, navigation }) => {
 
         {/* Group Evaluation Cards */}
         {groups.map((group, idx) => {
-          const rating = typeof group.rating === 'number' ? Math.max(0, Math.min(5, Math.round(group.rating))) : 0;
-          const starColor =
+          const rating =
+            typeof group.rating === 'number'
+              ? Math.max(0, Math.min(5, Math.round(group.rating)))
+              : 0;
+          const dotColor =
             rating >= 4
               ? colors.status.success
               : rating >= 3
@@ -472,21 +573,29 @@ const ProductDetailsScreen = ({ route, navigation }) => {
           return (
             <View key={`${group.type || 'group'}-${idx}`} style={styles.groupCard}>
               <View style={styles.groupHeader}>
-                <Text style={styles.groupTitle}>{group.type}</Text>
-                <View style={styles.ratingContainer}>
-                  {[1, 2, 3, 4, 5].map((star) => (
-                    <Text
-                      key={star}
-                      style={[
-                        styles.star,
-                        star <= rating ? { color: starColor } : styles.starEmpty,
-                      ]}
-                    >
-                      ★
+                <Text style={styles.groupTitle} numberOfLines={1}>
+                  {group.type}
+                </Text>
+                {rating > 0 && (
+                  <View style={styles.ratingContainer}>
+                    <View style={styles.ratingDots}>
+                      {[1, 2, 3, 4, 5].map((step) => (
+                        <View
+                          key={step}
+                          style={[
+                            styles.ratingDot,
+                            step <= rating
+                              ? { backgroundColor: dotColor }
+                              : styles.ratingDotEmpty,
+                          ]}
+                        />
+                      ))}
+                    </View>
+                    <Text style={[styles.ratingNumber, { color: dotColor }]}>
+                      {rating}/5
                     </Text>
-                  ))}
-                  {rating > 0 && <Text style={styles.ratingNumber}>{rating}/5</Text>}
-                </View>
+                  </View>
+                )}
               </View>
 
               {!!group.explanation && (
@@ -494,77 +603,58 @@ const ProductDetailsScreen = ({ route, navigation }) => {
               )}
 
               {!!group.recommendations && (
-                <View style={styles.recommendationBox}>
-                  <Icon
-                    name="info"
-                    size={16}
-                    color={colors.primaryDark}
-                    style={styles.recommendationIcon}
-                  />
-                  <Text style={styles.recommendations}>{group.recommendations}</Text>
-                </View>
+                <Text style={styles.recommendationLine}>{group.recommendations}</Text>
               )}
             </View>
           );
         })}
 
-        {/* Warnings Card */}
-        {warnings.length > 0 && (
-          <View style={styles.warningCard}>
-            <View style={styles.alertCardHeader}>
-              <Icon name="alert-circle" size={18} color={colors.status.error} />
-              <Text style={styles.warningHeader}>Advertencias</Text>
-            </View>
-            {warnings.map((warning, idx) => (
-              <View key={idx} style={styles.warningItem}>
-                <View style={styles.warningBullet} />
-                <Text style={styles.warningText}>{warning}</Text>
-              </View>
-            ))}
-          </View>
-        )}
-
-        {/* Contraindications Card */}
-        {contraindications.length > 0 && (
-          <View style={styles.contraCard}>
-            <View style={styles.alertCardHeader}>
-              <Icon name="shield-off" size={18} color={colors.status.warning} />
-              <Text style={styles.contraHeader}>Contraindicaciones</Text>
-            </View>
-            {contraindications.map((item, idx) => (
-              <View key={idx} style={styles.warningItem}>
-                <View style={[styles.warningBullet, { backgroundColor: colors.status.warning }]} />
-                <Text style={styles.warningText}>{item}</Text>
-              </View>
-            ))}
+        {/* Compact Warnings & Contraindications Pills */}
+        {combinedAlerts.length > 0 && (
+          <View style={styles.warningPillsWrap}>
+            {combinedAlerts.map((item, idx) => {
+              const isError = item.tone === 'error';
+              return (
+                <View
+                  key={idx}
+                  style={[
+                    styles.warningPill,
+                    isError ? styles.warningPillError : styles.warningPillWarning,
+                  ]}
+                >
+                  <Icon
+                    name={isError ? 'alert-circle' : 'shield-off'}
+                    size={14}
+                    color={isError ? colors.status.error : colors.status.warning}
+                    style={styles.warningPillIcon}
+                  />
+                  <Text style={styles.warningPillText}>{item.text}</Text>
+                </View>
+              );
+            })}
           </View>
         )}
 
         {groups.length === 0 && (
           <View style={styles.emptyContainer}>
-            <Icon name="info" size={28} color={colors.text.light} />
-            <Text style={styles.emptyText}>
-              No hay evaluación detallada disponible para este producto todavía.
-            </Text>
+            <Icon name="info" size={22} color={colors.text.light} />
+            <Text style={styles.emptyText}>Sin evaluación detallada</Text>
           </View>
         )}
 
-        {/* Attribution & Informational Disclaimer Footer */}
-        <View style={styles.disclaimerFooter}>
-          <Text style={styles.sourceAttribution}>
-            Fuente: {product.source || 'Bases públicas de productos'}
-            {product.id ? ` · Código ${product.id}` : ''}
+        {/* Minimalist Single-Line Tappable Legal Footer */}
+        <PressableScale
+          style={styles.footerTouch}
+          onPress={() => navigation.navigate('Legal', { doc: 'disclaimer' })}
+          scaleTo={0.98}
+          accessibilityRole="button"
+          accessibilityLabel="Ver fuentes y aviso legal"
+        >
+          <Text style={styles.footerText} numberOfLines={1}>
+            Fuente: {product.source || 'Bases públicas'} · Info orientativa
           </Text>
-          <Text style={styles.disclaimerText}>
-            Evaluación orientativa basada en datos de etiqueta. No sustituye el consejo médico ni nutricional profesional.
-          </Text>
-          <TouchableOpacity
-            onPress={() => navigation.navigate('Legal', { doc: 'disclaimer' })}
-            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-          >
-            <Text style={styles.disclaimerLink}>Ver fuentes y aviso legal</Text>
-          </TouchableOpacity>
-        </View>
+          <Icon name="chevron-right" size={13} color={colors.text.light} />
+        </PressableScale>
       </ScrollView>
     );
   };
@@ -583,12 +673,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
   };
 
   if (loading) {
-    return (
-      <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color={colors.primary} />
-        <Text style={styles.loadingLabel}>Analizando producto...</Text>
-      </View>
-    );
+    return renderLoadingSkeleton();
   }
 
   if (errorState || !product) {
@@ -596,51 +681,62 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     const isNotFound = errorState?.type === 'not_found';
 
     return (
-      <View style={styles.errorContainer}>
+      <View style={styles.errorOuter}>
         <View
           style={[
-            styles.errorIconCircle,
-            { backgroundColor: isNetwork ? colors.status.warningBg : colors.status.errorBg },
+            styles.errorContainer,
+            containerStyle,
+            { paddingHorizontal: horizontalPadding },
           ]}
         >
-          <Icon
-            name={isNetwork ? 'wifi-off' : isNotFound ? 'search' : 'alert-circle'}
-            size={36}
-            color={isNetwork ? colors.status.warning : colors.status.error}
-          />
-        </View>
+          <View
+            style={[
+              styles.errorIconCircle,
+              {
+                backgroundColor: isNetwork
+                  ? colors.status.warningBg
+                  : colors.status.errorBg,
+              },
+            ]}
+          >
+            <Icon
+              name={isNetwork ? 'wifi-off' : isNotFound ? 'search' : 'alert-circle'}
+              size={32}
+              color={isNetwork ? colors.status.warning : colors.status.error}
+            />
+          </View>
 
-        <Text style={styles.errorTitle}>
-          {isNetwork
-            ? 'Sin conexión a internet'
-            : isNotFound
-              ? 'Producto no encontrado'
-              : 'No pudimos cargar el producto'}
-        </Text>
+          <Text style={styles.errorTitle}>
+            {isNetwork
+              ? 'Sin conexión'
+              : isNotFound
+                ? 'No encontrado'
+                : 'Error al cargar'}
+          </Text>
 
-        <Text style={styles.errorText}>
-          {errorState?.message || 'No se encontró información disponible para este código.'}
-        </Text>
+          <Text style={styles.errorText}>
+            {errorState?.message || 'Sin datos disponibles.'}
+          </Text>
 
-        <View style={styles.errorActions}>
-          {errorState?.type !== 'invalid' && (
-            <TouchableOpacity style={styles.primaryActionBtn} onPress={loadProduct}>
-              <Icon name="refresh-cw" size={16} color={colors.white} />
-              <Text style={styles.primaryActionBtnText}>Reintentar</Text>
-            </TouchableOpacity>
-          )}
+          <View style={styles.errorActions}>
+            {errorState?.type !== 'invalid' && (
+              <PressableScale style={styles.primaryActionBtn} onPress={loadProduct}>
+                <Icon name="refresh-cw" size={16} color={colors.white} />
+                <Text style={styles.primaryActionBtnText}>Reintentar</Text>
+              </PressableScale>
+            )}
 
-          <TouchableOpacity style={styles.secondaryActionBtn} onPress={handleGoToScanner}>
-            <Icon name="camera" size={16} color={colors.primaryDark} />
-            <Text style={styles.secondaryActionBtnText}>Volver a Escanear</Text>
-          </TouchableOpacity>
+            <PressableScale style={styles.secondaryActionBtn} onPress={handleGoToScanner}>
+              <Icon name="camera" size={16} color={colors.primaryDark} />
+              <Text style={styles.secondaryActionBtnText}>Escanear</Text>
+            </PressableScale>
+          </View>
         </View>
       </View>
     );
   }
 
   const categoryLabel = CATEGORY_LABELS[product.category] || 'Producto';
-  const categoryIcon = CATEGORY_ICONS[product.category] || 'package';
   const nutriKey = product.nutriScore ? String(product.nutriScore).toLowerCase() : null;
   const nutriStyle = nutriKey ? NUTRISCORE_COLORS[nutriKey] : null;
   const novaNum = product.novaGroup ? Number(product.novaGroup) : null;
@@ -649,129 +745,164 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     ? product.healthAssessment.seals
     : [];
 
+  const brandQuantityLine = [
+    product.brand || 'Marca desconocida',
+    product.quantity ? String(product.quantity).trim() : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const hasHeroBadges = isVerified || nutriStyle || novaMeta || !seals.length;
+  const segmentWidth =
+    segmentTrackWidth > 8 ? (segmentTrackWidth - 8) / TABS.length : 0;
+  const indicatorTranslateX = tabAnim.interpolate({
+    inputRange: [0, 1, 2],
+    outputRange: [0, segmentWidth, segmentWidth * 2],
+  });
+
   return (
     <View style={styles.container}>
-      {/* Horizontal Product Hero Header */}
-      <View style={styles.header}>
-        <View style={styles.heroRow}>
-          {product.image_url && !imageError ? (
-            <View style={styles.imageFrame}>
-              <Image
-                source={{ uri: product.image_url }}
-                style={styles.productImage}
-                resizeMode="contain"
-                onError={() => setImageError(true)}
-              />
-            </View>
-          ) : (
-            <View style={styles.imagePlaceholder}>
-              <Icon name={categoryIcon} size={32} color={colors.primary} />
-            </View>
-          )}
+      {/* Compact De-cluttered Hero */}
+      <View style={styles.heroSurface}>
+        <View style={[containerStyle, { paddingHorizontal: horizontalPadding }]}>
+          <View style={styles.heroRow}>
+            <ProductArtwork
+              product={product}
+              uri={product.image_url}
+              category={product.category}
+              name={product.name}
+              size={isCompact ? 76 : 88}
+              borderRadius={radii.lg}
+            />
 
-          <View style={styles.headerContent}>
-            {isVerified && (
-              <View style={styles.verifiedBadgeContainer}>
-                <Icon name="check-circle" size={13} color={colors.white} />
-                <Text style={styles.verifiedText}>SaludAppble Verified</Text>
-              </View>
-            )}
+            <View style={styles.headerContent}>
+              <Text style={styles.productName} numberOfLines={2}>
+                {product.name || 'Producto sin nombre'}
+              </Text>
 
-            <Text style={styles.productName} numberOfLines={2}>
-              {product.name || 'Producto sin nombre'}
-            </Text>
+              <Text style={styles.brandQuantityLine} numberOfLines={1}>
+                {brandQuantityLine}
+              </Text>
 
-            <Text style={styles.productBrand} numberOfLines={1}>
-              {product.brand || 'Marca desconocida'}
-            </Text>
+              {hasHeroBadges && (
+                <View style={styles.badgesStrip}>
+                  {isVerified && (
+                    <View style={styles.verifiedPill}>
+                      <Icon name="check-circle" size={11} color={colors.white} />
+                      <Text style={styles.verifiedPillText}>Verificado</Text>
+                    </View>
+                  )}
 
-            <View style={styles.metaRow}>
-              <View style={styles.categoryPill}>
-                <Text style={styles.categoryPillText}>{categoryLabel}</Text>
-              </View>
-              {!!product.quantity && (
-                <View style={styles.quantityPill}>
-                  <Text style={styles.quantityPillText} numberOfLines={1}>
-                    {product.quantity}
-                  </Text>
+                  {nutriStyle && (
+                    <View style={[styles.nutriPill, { backgroundColor: nutriStyle.bg }]}>
+                      <Text style={[styles.nutriPillLabel, { color: nutriStyle.text }]}>
+                        NUTRI
+                      </Text>
+                      <Text style={[styles.nutriPillGrade, { color: nutriStyle.text }]}>
+                        {nutriKey.toUpperCase()}
+                      </Text>
+                    </View>
+                  )}
+
+                  {novaMeta && (
+                    <View style={[styles.novaPill, { backgroundColor: novaMeta.bg }]}>
+                      <Text style={[styles.novaPillText, { color: novaMeta.text }]}>
+                        NOVA {novaNum}
+                        {!isCompact ? ` · ${novaMeta.label}` : ''}
+                      </Text>
+                    </View>
+                  )}
+
+                  {!isVerified && !nutriStyle && !novaMeta && (
+                    <View style={styles.categoryPill}>
+                      <Text style={styles.categoryPillText}>{categoryLabel}</Text>
+                    </View>
+                  )}
                 </View>
               )}
             </View>
           </View>
-        </View>
 
-        {/* Nutri-Score / NOVA Pills */}
-        {(nutriStyle || novaMeta) && (
-          <View style={styles.badgesStrip}>
-            {nutriStyle && (
-              <View style={[styles.nutriPill, { backgroundColor: nutriStyle.bg }]}>
-                <Text style={[styles.nutriPillLabel, { color: nutriStyle.text }]}>
-                  NUTRI-SCORE
-                </Text>
-                <Text style={[styles.nutriPillGrade, { color: nutriStyle.text }]}>
-                  {nutriKey.toUpperCase()}
-                </Text>
-              </View>
-            )}
-
-            {novaMeta && (
-              <View style={[styles.novaPill, { backgroundColor: novaMeta.bg }]}>
-                <Text style={[styles.novaPillText, { color: novaMeta.text }]}>
-                  NOVA {novaNum} · {novaMeta.label}
-                </Text>
-              </View>
-            )}
-          </View>
-        )}
-
-        {/* Chilean MINSAL Ley 20.606 Black Octagon-Style Seals */}
-        {seals.length > 0 && (
-          <View style={styles.sealsStrip}>
-            {seals.map((seal, idx) => {
-              const { prefix, nutrient } = parseSealLabel(seal);
-              return (
-                <View key={seal.key || idx} style={styles.minsalSealOuter}>
-                  <View style={styles.minsalSealInner}>
-                    <Text style={styles.minsalSealPrefix}>{prefix}</Text>
-                    <Text style={styles.minsalSealNutrient} numberOfLines={1}>
-                      {nutrient}
-                    </Text>
+          {/* Chilean MINSAL Ley 20.606 Crisp Black Octagons */}
+          {seals.length > 0 && (
+            <View style={styles.sealsStrip}>
+              {seals.map((seal, idx) => {
+                const { prefix, nutrient } = parseSealLabel(seal);
+                return (
+                  <View key={seal.key || idx} style={styles.minsalSealOuter}>
+                    <View style={styles.minsalSealInner}>
+                      <Text style={styles.minsalSealPrefix}>{prefix}</Text>
+                      <Text style={styles.minsalSealNutrient} numberOfLines={1}>
+                        {nutrient}
+                      </Text>
+                    </View>
                   </View>
-                </View>
+                );
+              })}
+            </View>
+          )}
+        </View>
+      </View>
+
+      {/* 2030 Floating Pill Segmented Tab Switcher */}
+      <View style={styles.segmentedWrapper}>
+        <View style={[containerStyle, { paddingHorizontal: horizontalPadding }]}>
+          <View
+            style={styles.segmentedTrack}
+            onLayout={(e) => {
+              const nextWidth = e.nativeEvent.layout.width;
+              if (nextWidth > 0 && Math.abs(nextWidth - segmentTrackWidth) > 0.5) {
+                setSegmentTrackWidth(nextWidth);
+              }
+            }}
+          >
+            {segmentWidth > 0 && (
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.segmentedIndicator,
+                  {
+                    width: segmentWidth,
+                    transform: [{ translateX: indicatorTranslateX }],
+                  },
+                ]}
+              />
+            )}
+
+            {TABS.map((tab) => {
+              const isActive = activeTab === tab.key;
+              return (
+                <PressableScale
+                  key={tab.key}
+                  scaleTo={0.96}
+                  style={[
+                    styles.segmentedTab,
+                    segmentWidth === 0 && isActive && styles.segmentedTabFallbackActive,
+                  ]}
+                  onPress={() => setActiveTab(tab.key)}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: isActive }}
+                  accessibilityLabel={tab.title}
+                >
+                  <Icon
+                    name={tab.icon}
+                    size={15}
+                    color={isActive ? colors.primaryDark : colors.text.secondary}
+                  />
+                  <Text
+                    style={[
+                      styles.segmentedLabel,
+                      isActive ? styles.segmentedLabelActive : styles.segmentedLabelInactive,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {tab.title}
+                  </Text>
+                </PressableScale>
               );
             })}
           </View>
-        )}
-      </View>
-
-      {/* Custom Tab Bar */}
-      <View style={styles.tabBar}>
-        {TABS.map((tab) => {
-          const isActive = activeTab === tab.key;
-          return (
-            <TouchableOpacity
-              key={tab.key}
-              style={[styles.tabItem, isActive && styles.tabItemActive]}
-              onPress={() => setActiveTab(tab.key)}
-              accessibilityRole="tab"
-              accessibilityState={{ selected: isActive }}
-            >
-              <Icon
-                name={tab.icon}
-                size={18}
-                color={isActive ? colors.primary : colors.text.light}
-              />
-              <Text
-                style={[
-                  styles.tabLabel,
-                  isActive ? styles.tabLabelActive : styles.tabLabelInactive,
-                ]}
-              >
-                {tab.title}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
+        </View>
       </View>
 
       {/* Active Tab Content */}
@@ -801,11 +932,10 @@ const styles = StyleSheet.create({
   headerActionBtnFav: {
     backgroundColor: colors.status.errorBg,
   },
-  header: {
-    paddingHorizontal: spacing.md,
-    paddingTop: spacing.md,
-    paddingBottom: spacing.sm + 4,
+  heroSurface: {
     backgroundColor: colors.surface,
+    paddingTop: spacing.sm + 4,
+    paddingBottom: spacing.sm + 4,
     borderBottomWidth: 1,
     borderBottomColor: colors.borderLight,
   },
@@ -813,125 +943,77 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
   },
-  imageFrame: {
-    width: 88,
-    height: 88,
-    borderRadius: radii.md,
-    backgroundColor: colors.white,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: 6,
-    alignItems: 'center',
-    justifyContent: 'center',
-    overflow: 'hidden',
-  },
-  productImage: {
-    width: '100%',
-    height: '100%',
-  },
-  imagePlaceholder: {
-    width: 88,
-    height: 88,
-    borderRadius: radii.md,
-    backgroundColor: colors.primarySoft,
-    borderWidth: 1,
-    borderColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   headerContent: {
     flex: 1,
-    marginLeft: spacing.md,
+    marginLeft: spacing.sm + 6,
     justifyContent: 'center',
-  },
-  verifiedBadgeContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.primary,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radii.full,
-    alignSelf: 'flex-start',
-    marginBottom: 4,
-  },
-  verifiedText: {
-    ...typography.micro,
-    color: colors.white,
-    fontWeight: '700',
-    marginLeft: 4,
   },
   productName: {
     ...typography.h3,
     color: colors.text.primary,
     lineHeight: 22,
   },
-  productBrand: {
+  brandQuantityLine: {
     ...typography.caption,
     color: colors.text.secondary,
     marginTop: 2,
-    fontWeight: '600',
-  },
-  metaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 6,
-    marginTop: 6,
-  },
-  categoryPill: {
-    backgroundColor: colors.primarySoft,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: radii.full,
-  },
-  categoryPillText: {
-    ...typography.micro,
-    color: colors.primaryDark,
-    fontWeight: '700',
-  },
-  quantityPill: {
-    backgroundColor: colors.surfaceAlt,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: radii.full,
-    maxWidth: 130,
-  },
-  quantityPillText: {
-    ...typography.micro,
-    color: colors.text.secondary,
-    fontWeight: '600',
   },
   badgesStrip: {
     flexDirection: 'row',
     alignItems: 'center',
     flexWrap: 'wrap',
-    gap: 8,
-    marginTop: spacing.sm + 2,
+    gap: 6,
+    marginTop: 7,
+  },
+  verifiedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.primary,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radii.full,
+    gap: 4,
+  },
+  verifiedPillText: {
+    ...typography.micro,
+    color: colors.white,
+    fontWeight: '700',
+  },
+  categoryPill: {
+    backgroundColor: colors.surfaceAlt,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radii.full,
+  },
+  categoryPillText: {
+    ...typography.micro,
+    color: colors.text.secondary,
+    fontWeight: '600',
   },
   nutriPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
     borderRadius: radii.sm,
-    gap: 5,
+    gap: 4,
   },
   nutriPillLabel: {
-    fontSize: 10,
+    fontSize: 9,
     fontWeight: '700',
     letterSpacing: 0.4,
   },
   nutriPillGrade: {
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '900',
   },
   novaPill: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
     borderRadius: radii.sm,
   },
   novaPillText: {
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: '700',
   },
   sealsStrip: {
@@ -950,50 +1032,69 @@ const styles = StyleSheet.create({
     borderColor: '#FFFFFF',
     borderRadius: 4,
     paddingHorizontal: 7,
-    paddingVertical: 3,
+    paddingVertical: 2,
     alignItems: 'center',
     justifyContent: 'center',
   },
   minsalSealPrefix: {
     color: '#FFFFFF',
-    fontSize: 8,
+    fontSize: 7.5,
     fontWeight: '800',
-    letterSpacing: 0.8,
+    letterSpacing: 0.7,
   },
   minsalSealNutrient: {
     color: '#FFFFFF',
-    fontSize: 10,
+    fontSize: 9.5,
     fontWeight: '900',
     letterSpacing: 0.3,
   },
-  tabBar: {
-    flexDirection: 'row',
-    backgroundColor: colors.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
+  segmentedWrapper: {
+    backgroundColor: colors.background,
+    paddingTop: spacing.sm + 4,
+    paddingBottom: spacing.xs + 2,
   },
-  tabItem: {
+  segmentedTrack: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surfaceAlt,
+    borderRadius: radii.full,
+    padding: 4,
+    borderWidth: 1,
+    borderColor: colors.border,
+    position: 'relative',
+  },
+  segmentedIndicator: {
+    position: 'absolute',
+    top: 4,
+    bottom: 4,
+    left: 4,
+    borderRadius: radii.full,
+    backgroundColor: colors.surface,
+    ...shadows.sm,
+  },
+  segmentedTab: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 12,
+    paddingVertical: 9,
     gap: 6,
-    borderBottomWidth: 2.5,
-    borderBottomColor: 'transparent',
+    borderRadius: radii.full,
+    zIndex: 1,
   },
-  tabItemActive: {
-    borderBottomColor: colors.primary,
+  segmentedTabFallbackActive: {
+    backgroundColor: colors.surface,
+    ...shadows.sm,
   },
-  tabLabel: {
+  segmentedLabel: {
     ...typography.caption,
   },
-  tabLabelActive: {
-    color: colors.primary,
+  segmentedLabelActive: {
+    color: colors.primaryDark,
     fontWeight: '700',
   },
-  tabLabelInactive: {
-    color: colors.text.light,
+  segmentedLabelInactive: {
+    color: colors.text.secondary,
     fontWeight: '600',
   },
   contentWrapper: {
@@ -1003,81 +1104,72 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    padding: spacing.md,
+    paddingTop: spacing.sm,
     paddingBottom: spacing.xl,
   },
-  scoreBanner: {
+  scoreCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    padding: spacing.md,
+    marginBottom: spacing.sm + 4,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    ...shadows.sm,
+  },
+  scoreCardTop: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    padding: spacing.md,
-    borderRadius: radii.lg,
-    marginBottom: spacing.md,
-    ...shadows.md,
+    gap: 12,
   },
-  scoreBannerLeft: {
+  scoreVerdictRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
     flex: 1,
-    paddingRight: spacing.sm,
+    gap: 10,
   },
-  trafficDots: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    marginBottom: 6,
-  },
-  trafficDot: {
-    width: 7,
-    height: 7,
+  scoreIconCircle: {
+    width: 36,
+    height: 36,
     borderRadius: radii.full,
-    backgroundColor: 'rgba(255,255,255,0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  trafficDotActive: {
-    width: 18,
-    backgroundColor: colors.white,
+  scoreVerdictLabel: {
+    ...typography.h3,
+    color: colors.text.primary,
+    flex: 1,
   },
-  statusTitleRow: {
+  scoreValueWrap: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
+    alignItems: 'baseline',
   },
-  statusHeaderText: {
-    ...typography.h2,
-    color: colors.white,
-  },
-  statusSubtitleText: {
-    ...typography.caption,
-    color: 'rgba(255,255,255,0.9)',
-    marginTop: 3,
-  },
-  scoreBadge: {
-    backgroundColor: colors.white,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: radii.md,
-    alignItems: 'center',
-    minWidth: 66,
-  },
-  scoreBadgeValue: {
-    fontSize: 22,
+  scoreValueNum: {
+    fontSize: 24,
     fontWeight: '800',
-    lineHeight: 24,
+    lineHeight: 28,
   },
-  scoreBadgeMax: {
+  scoreValueMax: {
     fontSize: 13,
     fontWeight: '600',
     color: colors.text.light,
+    marginLeft: 1,
   },
-  scoreBadgeCaption: {
-    fontSize: 9,
-    fontWeight: '700',
-    color: colors.text.light,
-    letterSpacing: 0.6,
-    marginTop: 2,
+  scoreTrack: {
+    height: 8,
+    borderRadius: radii.full,
+    backgroundColor: colors.surfaceAlt,
+    overflow: 'hidden',
+    marginTop: spacing.sm + 4,
+  },
+  scoreFill: {
+    height: '100%',
+    borderRadius: radii.full,
   },
   personalAlertsCard: {
     borderRadius: radii.lg,
     padding: spacing.md,
-    marginBottom: spacing.md,
+    marginBottom: spacing.sm + 4,
     borderWidth: 1.5,
   },
   personalAlertsHigh: {
@@ -1092,30 +1184,29 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: spacing.sm,
+    marginBottom: spacing.xs + 2,
   },
   personalAlertsTitleWrap: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 7,
   },
   personalAlertsTitle: {
-    ...typography.h3,
+    ...typography.bodyBold,
   },
   adjustProfileLink: {
     ...typography.caption,
     color: colors.primaryDark,
     fontWeight: '700',
-    textDecorationLine: 'underline',
   },
   personalAlertItem: {
-    paddingVertical: spacing.xs + 2,
+    paddingVertical: 5,
   },
   personalAlertItemDivider: {
     borderTopWidth: 1,
     borderTopColor: 'rgba(15, 23, 42, 0.08)',
-    marginTop: spacing.xs,
-    paddingTop: spacing.sm,
+    marginTop: 4,
+    paddingTop: 8,
   },
   personalAlertItemTop: {
     flexDirection: 'row',
@@ -1124,7 +1215,8 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   personalAlertItemTitle: {
-    ...typography.bodyBold,
+    ...typography.caption,
+    fontWeight: '700',
     color: colors.text.primary,
     flex: 1,
   },
@@ -1134,7 +1226,7 @@ const styles = StyleSheet.create({
     borderRadius: radii.full,
   },
   severityPillText: {
-    fontSize: 10,
+    fontSize: 9.5,
     fontWeight: '800',
     color: colors.white,
     letterSpacing: 0.4,
@@ -1142,12 +1234,12 @@ const styles = StyleSheet.create({
   personalAlertDetail: {
     ...typography.caption,
     color: colors.text.secondary,
-    marginTop: 4,
-    lineHeight: 19,
+    marginTop: 3,
+    lineHeight: 18,
   },
   groupCard: {
     backgroundColor: colors.surface,
-    marginBottom: spacing.md,
+    marginBottom: spacing.sm + 4,
     padding: spacing.md,
     borderRadius: radii.lg,
     borderWidth: 1,
@@ -1158,167 +1250,151 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: spacing.sm,
-    gap: 8,
+    gap: 10,
+    marginBottom: 6,
   },
   groupTitle: {
-    ...typography.h3,
+    ...typography.bodyBold,
     color: colors.text.primary,
     flex: 1,
   },
   ratingContainer: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 7,
   },
-  star: {
-    fontSize: 16,
-    marginLeft: 1,
+  ratingDots: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3.5,
   },
-  starEmpty: {
-    color: colors.border,
+  ratingDot: {
+    width: 7,
+    height: 7,
+    borderRadius: radii.full,
+  },
+  ratingDotEmpty: {
+    backgroundColor: colors.border,
   },
   ratingNumber: {
     ...typography.micro,
-    color: colors.text.light,
     fontWeight: '700',
-    marginLeft: 6,
   },
   explanation: {
     ...typography.body,
+    fontSize: 14,
     color: colors.text.secondary,
-    lineHeight: 22,
-    marginBottom: spacing.sm + 4,
+    lineHeight: 20,
   },
-  recommendationBox: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    backgroundColor: colors.primarySoft,
-    padding: spacing.sm + 4,
-    borderRadius: radii.md,
-  },
-  recommendationIcon: {
-    marginRight: 8,
-    marginTop: 2,
-  },
-  recommendations: {
+  recommendationLine: {
     ...typography.caption,
     color: colors.primaryDark,
-    flex: 1,
-    lineHeight: 19,
-    fontWeight: '500',
+    marginTop: spacing.sm,
+    paddingTop: spacing.sm,
+    borderTopWidth: 1,
+    borderTopColor: colors.borderLight,
+    lineHeight: 18,
+    fontWeight: '600',
   },
-  warningCard: {
-    backgroundColor: colors.status.errorBg,
-    padding: spacing.md,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: '#FCA5A5',
-    marginBottom: spacing.md,
-  },
-  contraCard: {
-    backgroundColor: colors.status.warningBg,
-    padding: spacing.md,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: '#FCD34D',
-    marginBottom: spacing.md,
-  },
-  alertCardHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  warningPillsWrap: {
     gap: 8,
-    marginBottom: spacing.sm,
+    marginBottom: spacing.sm + 4,
   },
-  warningHeader: {
-    ...typography.h3,
-    color: colors.status.error,
-  },
-  contraHeader: {
-    ...typography.h3,
-    color: colors.status.warning,
-  },
-  warningItem: {
+  warningPill: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    marginTop: spacing.xs + 2,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    gap: 8,
   },
-  warningBullet: {
-    width: 6,
-    height: 6,
-    borderRadius: radii.full,
-    backgroundColor: colors.status.error,
-    marginTop: 7,
-    marginRight: 10,
+  warningPillError: {
+    backgroundColor: colors.status.errorBg,
+    borderColor: '#FCA5A5',
   },
-  warningText: {
+  warningPillWarning: {
+    backgroundColor: colors.status.warningBg,
+    borderColor: '#FCD34D',
+  },
+  warningPillIcon: {
+    marginTop: 2,
+  },
+  warningPillText: {
     ...typography.caption,
     color: colors.text.primary,
     flex: 1,
-    lineHeight: 19,
+    lineHeight: 18,
   },
   emptyContainer: {
-    padding: spacing.xl,
+    padding: spacing.lg,
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
     borderWidth: 1,
     borderColor: colors.borderLight,
-    marginBottom: spacing.md,
-    gap: 8,
+    marginBottom: spacing.sm + 4,
+    gap: 6,
   },
   emptyText: {
-    ...typography.body,
+    ...typography.caption,
     color: colors.text.light,
-    textAlign: 'center',
   },
-  disclaimerFooter: {
-    marginTop: spacing.sm,
-    paddingTop: spacing.md,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
+  footerTouch: {
+    flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-  },
-  sourceAttribution: {
-    ...typography.micro,
-    color: colors.text.secondary,
-    fontWeight: '600',
-    textAlign: 'center',
-  },
-  disclaimerText: {
-    ...typography.micro,
-    color: colors.text.light,
-    textAlign: 'center',
-    lineHeight: 16,
-  },
-  disclaimerLink: {
-    ...typography.micro,
-    color: colors.primaryDark,
-    fontWeight: '700',
-    textDecorationLine: 'underline',
-    marginTop: 4,
-  },
-  loadingContainer: {
-    flex: 1,
     justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: colors.background,
-    gap: 12,
+    gap: 4,
+    paddingVertical: spacing.sm + 4,
+    marginTop: spacing.xs,
   },
-  loadingLabel: {
-    ...typography.body,
-    color: colors.text.secondary,
+  footerText: {
+    ...typography.micro,
+    color: colors.text.light,
+    fontWeight: '600',
+  },
+  skeletonPillsRow: {
+    flexDirection: 'row',
+    gap: 6,
+    marginTop: 10,
+  },
+  skeletonBody: {
+    paddingTop: spacing.sm + 4,
+    gap: spacing.sm + 4,
+  },
+  skeletonSegmentShell: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    backgroundColor: colors.surface,
+    borderRadius: radii.full,
+    padding: 5,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+  },
+  skeletonCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    padding: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+  },
+  skeletonRowBetween: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  errorOuter: {
+    flex: 1,
+    backgroundColor: colors.background,
+    justifyContent: 'center',
   },
   errorContainer: {
-    flex: 1,
-    justifyContent: 'center',
     alignItems: 'center',
-    padding: spacing.xl,
-    backgroundColor: colors.background,
+    paddingVertical: spacing.xl,
   },
   errorIconCircle: {
-    width: 76,
-    height: 76,
+    width: 68,
+    height: 68,
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1334,11 +1410,11 @@ const styles = StyleSheet.create({
     ...typography.body,
     color: colors.text.secondary,
     textAlign: 'center',
-    lineHeight: 22,
     marginBottom: spacing.lg,
   },
   errorActions: {
     width: '100%',
+    maxWidth: 320,
     gap: 10,
   },
   primaryActionBtn: {
@@ -1347,7 +1423,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     backgroundColor: colors.primary,
-    paddingVertical: 14,
+    paddingVertical: 13,
     borderRadius: radii.md,
     ...shadows.sm,
   },
@@ -1361,7 +1437,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     backgroundColor: colors.primarySoft,
-    paddingVertical: 14,
+    paddingVertical: 13,
     borderRadius: radii.md,
     borderWidth: 1,
     borderColor: colors.primary,

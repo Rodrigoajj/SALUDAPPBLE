@@ -21,12 +21,12 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { StatusBar } from 'expo-status-bar';
 import { Feather } from '@expo/vector-icons';
 import { colors, spacing, radii, shadows, typography } from '../styles/theme';
+import { useResponsive, PressableScale } from '../utils/responsive';
 
-const VIEWFINDER_WIDTH = 272;
-const VIEWFINDER_HEIGHT = 184;
 const CORNER_SIZE = 30;
 const CORNER_THICKNESS = 4;
 const CORNER_RADIUS = 16;
+const LOCK_FLASH_MS = 280;
 
 const BARCODE_TYPES = ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'code39'];
 const BARCODE_SCANNER_SETTINGS = { barcodeTypes: BARCODE_TYPES };
@@ -41,6 +41,7 @@ const WEB_SAMPLE_BARCODES = [
 const ScanScreen = ({ navigation }) => {
   const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
+  const { width, isCompact, isTablet, containerStyle, horizontalPadding } = useResponsive();
   const [permission, requestPermission, getPermission] = useCameraPermissions();
 
   const [appState, setAppState] = useState(AppState.currentState || 'active');
@@ -50,14 +51,32 @@ const ScanScreen = ({ navigation }) => {
   const [cameraKey, setCameraKey] = useState(0);
 
   const [scanned, setScanned] = useState(false);
+  const [lockDetected, setLockDetected] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [manualModalVisible, setManualModalVisible] = useState(false);
   const [manualCode, setManualCode] = useState('');
   const [manualError, setManualError] = useState('');
 
   const laserAnim = useRef(new Animated.Value(0)).current;
+  const lockScaleAnim = useRef(new Animated.Value(1)).current;
+  const lockFlashAnim = useRef(new Animated.Value(0)).current;
+  const navTimerRef = useRef(null);
+
   const isAppActive = appState === 'active';
   const hasPermission = Boolean(permission?.granted);
+
+  // Responsive reticle sizing across iPhone SE, standard iPhones, and iPads
+  const reticleWidth = Math.round(
+    Math.min(isTablet ? 360 : 300, Math.max(230, width * (isCompact ? 0.78 : 0.72)))
+  );
+  const reticleHeight = Math.round(reticleWidth * 0.66);
+
+  const clearPendingNav = useCallback(() => {
+    if (navTimerRef.current) {
+      clearTimeout(navTimerRef.current);
+      navTimerRef.current = null;
+    }
+  }, []);
 
   // Track AppState so iOS permission dialog dismissal & Settings return refresh cleanly
   useEffect(() => {
@@ -74,17 +93,23 @@ const ScanScreen = ({ navigation }) => {
   // Reset scanner state on focus and refresh permission status
   useFocusEffect(
     useCallback(() => {
+      clearPendingNav();
       setScanned(false);
+      setLockDetected(false);
       setCameraError(null);
+      lockScaleAnim.setValue(1);
+      lockFlashAnim.setValue(0);
       if (Platform.OS !== 'web') {
         getPermission?.();
       }
       return () => {
+        clearPendingNav();
         setTorchOn(false);
         setCameraReady(false);
         setCameraMountReady(false);
+        setLockDetected(false);
       };
-    }, [getPermission])
+    }, [getPermission, clearPendingNav, lockScaleAnim, lockFlashAnim])
   );
 
   // Delay CameraView mount briefly after focus/permission/app-active so iOS finishes
@@ -141,7 +166,15 @@ const ScanScreen = ({ navigation }) => {
     return () => {
       loop.stop();
     };
-  }, [isFocused, hasPermission, cameraMountReady, scanned, manualModalVisible, cameraError, laserAnim]);
+  }, [
+    isFocused,
+    hasPermission,
+    cameraMountReady,
+    scanned,
+    manualModalVisible,
+    cameraError,
+    laserAnim,
+  ]);
 
   const handleRequestPermission = useCallback(async () => {
     try {
@@ -164,14 +197,60 @@ const ScanScreen = ({ navigation }) => {
   }, []);
 
   const navigateWithBarcode = useCallback(
-    (rawBarcode) => {
+    (rawBarcode, options = {}) => {
+      const { withLockFlash = false } = options;
       const clean = String(rawBarcode || '').trim();
       if (!clean) return;
+
+      clearPendingNav();
       setScanned(true);
       setTorchOn(false);
-      navigation.navigate('ProductDetails', { barcode: clean });
+
+      if (!withLockFlash) {
+        navigation.navigate('ProductDetails', { barcode: clean });
+        return;
+      }
+
+      setLockDetected(true);
+      lockFlashAnim.setValue(0);
+      lockScaleAnim.setValue(1);
+
+      Animated.parallel([
+        Animated.sequence([
+          Animated.timing(lockFlashAnim, {
+            toValue: 1,
+            duration: 110,
+            useNativeDriver: true,
+          }),
+          Animated.timing(lockFlashAnim, {
+            toValue: 0.35,
+            duration: 160,
+            useNativeDriver: true,
+          }),
+        ]),
+        Animated.sequence([
+          Animated.spring(lockScaleAnim, {
+            toValue: 1.04,
+            tension: 300,
+            friction: 16,
+            useNativeDriver: true,
+          }),
+          Animated.spring(lockScaleAnim, {
+            toValue: 1,
+            tension: 260,
+            friction: 18,
+            useNativeDriver: true,
+          }),
+        ]),
+      ]).start();
+
+      navTimerRef.current = setTimeout(() => {
+        navTimerRef.current = null;
+        setLockDetected(false);
+        navigation.navigate('ProductDetails', { barcode: clean });
+      }, LOCK_FLASH_MS);
     },
-    [navigation]
+    [navigation, clearPendingNav, lockFlashAnim, lockScaleAnim]
   );
 
   const handleBarCodeScanned = useCallback(
@@ -179,7 +258,7 @@ const ScanScreen = ({ navigation }) => {
       if (scanned || manualModalVisible) return;
       const clean = String(data || '').trim();
       if (!clean) return;
-      navigateWithBarcode(clean);
+      navigateWithBarcode(clean, { withLockFlash: true });
     },
     [scanned, manualModalVisible, navigateWithBarcode]
   );
@@ -190,7 +269,7 @@ const ScanScreen = ({ navigation }) => {
   }, []);
 
   const handleCameraMountError = useCallback((event) => {
-    const message = event?.message || 'No se pudo iniciar la cámara en este dispositivo.';
+    const message = event?.message || 'No se pudo iniciar la cámara.';
     if (__DEV__) {
       console.warn('[ScanScreen] Camera mount error:', message);
     }
@@ -201,13 +280,13 @@ const ScanScreen = ({ navigation }) => {
   const handleManualSubmit = () => {
     const clean = manualCode.replace(/\s+/g, '');
     if (clean.length < 4) {
-      setManualError('Ingresa un código de barras válido (mínimo 4 caracteres).');
+      setManualError('Ingresa al menos 4 dígitos.');
       return;
     }
     setManualError('');
     setManualModalVisible(false);
     setManualCode('');
-    navigateWithBarcode(clean);
+    navigateWithBarcode(clean, { withLockFlash: false });
   };
 
   const openManualModal = () => {
@@ -237,28 +316,26 @@ const ScanScreen = ({ navigation }) => {
           activeOpacity={1}
           onPress={closeManualModal}
         />
-        <View style={styles.modalSheet}>
+        <View style={[styles.modalSheet, isTablet && styles.modalSheetTablet]}>
           <View style={styles.modalHandle} />
           <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Ingresar código de barras</Text>
-            <TouchableOpacity
+            <Text style={styles.modalTitle}>Código manual</Text>
+            <PressableScale
               style={styles.modalCloseBtn}
               onPress={closeManualModal}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              scaleTo={0.92}
+              accessibilityLabel="Cerrar"
             >
               <Feather name="x" size={18} color={colors.text.secondary} />
-            </TouchableOpacity>
+            </PressableScale>
           </View>
-
-          <Text style={styles.modalSubtitle}>
-            Útil cuando la etiqueta está dañada, arrugada o hay poca iluminación.
-          </Text>
 
           <View style={styles.modalInputWrap}>
             <Feather name="hash" size={18} color={colors.text.light} />
             <TextInput
               style={styles.modalInput}
-              placeholder="Ej: 7501055310866"
+              placeholder="7501055310866"
               placeholderTextColor={colors.text.light}
               value={manualCode}
               onChangeText={(val) => {
@@ -271,9 +348,13 @@ const ScanScreen = ({ navigation }) => {
               onSubmitEditing={handleManualSubmit}
             />
             {manualCode.length > 0 && (
-              <TouchableOpacity onPress={() => setManualCode('')}>
+              <PressableScale
+                onPress={() => setManualCode('')}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                scaleTo={0.9}
+              >
                 <Feather name="x-circle" size={16} color={colors.text.light} />
-              </TouchableOpacity>
+              </PressableScale>
             )}
           </View>
 
@@ -281,14 +362,14 @@ const ScanScreen = ({ navigation }) => {
             <Text style={styles.modalError}>{manualError}</Text>
           )}
 
-          <TouchableOpacity
+          <PressableScale
             style={styles.modalSubmitBtn}
             onPress={handleManualSubmit}
-            activeOpacity={0.85}
+            scaleTo={0.97}
           >
             <Feather name="search" size={17} color={colors.white} />
-            <Text style={styles.modalSubmitText}>Analizar Producto</Text>
-          </TouchableOpacity>
+            <Text style={styles.modalSubmitText}>Analizar</Text>
+          </PressableScale>
         </View>
       </KeyboardAvoidingView>
     </Modal>
@@ -299,23 +380,27 @@ const ScanScreen = ({ navigation }) => {
     return (
       <SafeAreaView style={styles.webSafeContainer}>
         <ScrollView
-          contentContainerStyle={styles.webScrollContent}
+          contentContainerStyle={[
+            styles.webScrollContent,
+            containerStyle,
+            { paddingHorizontal: horizontalPadding },
+          ]}
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.webCard}>
             <View style={styles.webIconCircle}>
-              <Feather name="camera-off" size={30} color={colors.primary} />
+              <Feather name="camera-off" size={28} color={colors.primary} />
             </View>
-            <Text style={styles.webTitle}>Escáner de cámara en móvil</Text>
+            <Text style={styles.webTitle}>Escáner en móvil</Text>
             <Text style={styles.webSubtitle}>
-              El escáner en vivo funciona en iOS y Android. En web puedes analizar cualquier producto ingresando su código de barras:
+              Ingresa un código de barras para analizar en web.
             </Text>
 
             <View style={styles.webInputWrap}>
               <Feather name="hash" size={18} color={colors.text.light} />
               <TextInput
                 style={styles.webInput}
-                placeholder="Ej: 3017620422003"
+                placeholder="3017620422003"
                 placeholderTextColor={colors.text.light}
                 value={manualCode}
                 onChangeText={(val) => {
@@ -331,24 +416,24 @@ const ScanScreen = ({ navigation }) => {
               <Text style={styles.modalError}>{manualError}</Text>
             )}
 
-            <TouchableOpacity
+            <PressableScale
               style={styles.webSubmitButton}
               onPress={handleManualSubmit}
-              activeOpacity={0.85}
+              scaleTo={0.97}
             >
               <Feather name="search" size={17} color={colors.white} />
-              <Text style={styles.webSubmitButtonText}>Buscar Producto</Text>
-            </TouchableOpacity>
+              <Text style={styles.webSubmitButtonText}>Buscar</Text>
+            </PressableScale>
 
             <View style={styles.samplesSection}>
-              <Text style={styles.samplesHeading}>Códigos reales de prueba</Text>
+              <Text style={styles.samplesHeading}>Ejemplos</Text>
               <View style={styles.samplesGrid}>
                 {WEB_SAMPLE_BARCODES.map((sample) => (
-                  <TouchableOpacity
+                  <PressableScale
                     key={sample.code}
                     style={styles.sampleChip}
-                    onPress={() => navigateWithBarcode(sample.code)}
-                    activeOpacity={0.78}
+                    onPress={() => navigateWithBarcode(sample.code, { withLockFlash: false })}
+                    scaleTo={0.98}
                   >
                     <View>
                       <Text style={styles.sampleLabel}>{sample.label}</Text>
@@ -357,7 +442,7 @@ const ScanScreen = ({ navigation }) => {
                       </Text>
                     </View>
                     <Feather name="arrow-right" size={15} color={colors.primary} />
-                  </TouchableOpacity>
+                  </PressableScale>
                 ))}
               </View>
             </View>
@@ -372,7 +457,6 @@ const ScanScreen = ({ navigation }) => {
     return (
       <SafeAreaView style={styles.permissionSafeContainer}>
         <ActivityIndicator size="large" color={colors.primary} />
-        <Text style={styles.loadingLabel}>Verificando acceso a la cámara...</Text>
       </SafeAreaView>
     );
   }
@@ -384,41 +468,41 @@ const ScanScreen = ({ navigation }) => {
       <SafeAreaView style={styles.permissionSafeContainer}>
         <View style={styles.permissionCard}>
           <View style={styles.permissionIconCircle}>
-            <Feather name="camera-off" size={32} color={colors.primary} />
+            <Feather name="camera-off" size={30} color={colors.primary} />
           </View>
-          <Text style={styles.permissionTitle}>Necesitamos tu cámara</Text>
+          <Text style={styles.permissionTitle}>Acceso a la cámara</Text>
           <Text style={styles.permissionBody}>
-            SaludAppble utiliza la cámara únicamente en tu dispositivo para decodificar códigos de barras. No almacenamos ni subimos fotos.
+            Escanea códigos de barras en tu dispositivo.
           </Text>
 
           {permanentlyDenied ? (
-            <TouchableOpacity
+            <PressableScale
               style={styles.permissionPrimaryBtn}
               onPress={() => Linking.openSettings()}
-              activeOpacity={0.85}
+              scaleTo={0.97}
             >
               <Feather name="settings" size={17} color={colors.white} />
-              <Text style={styles.permissionPrimaryText}>Abrir Configuración</Text>
-            </TouchableOpacity>
+              <Text style={styles.permissionPrimaryText}>Abrir Ajustes</Text>
+            </PressableScale>
           ) : (
-            <TouchableOpacity
+            <PressableScale
               style={styles.permissionPrimaryBtn}
               onPress={handleRequestPermission}
-              activeOpacity={0.85}
+              scaleTo={0.97}
             >
               <Feather name="camera" size={17} color={colors.white} />
-              <Text style={styles.permissionPrimaryText}>Permitir Cámara</Text>
-            </TouchableOpacity>
+              <Text style={styles.permissionPrimaryText}>Permitir cámara</Text>
+            </PressableScale>
           )}
 
-          <TouchableOpacity
+          <PressableScale
             style={styles.permissionSecondaryBtn}
             onPress={openManualModal}
-            activeOpacity={0.8}
+            scaleTo={0.97}
           >
             <Feather name="edit-3" size={16} color={colors.primaryDark} />
-            <Text style={styles.permissionSecondaryText}>Ingresar código manual</Text>
-          </TouchableOpacity>
+            <Text style={styles.permissionSecondaryText}>Código manual</Text>
+          </PressableScale>
         </View>
         {renderManualModal()}
       </SafeAreaView>
@@ -427,7 +511,7 @@ const ScanScreen = ({ navigation }) => {
 
   const laserTranslateY = laserAnim.interpolate({
     inputRange: [0, 1],
-    outputRange: [12, VIEWFINDER_HEIGHT - 16],
+    outputRange: [12, Math.max(24, reticleHeight - 16)],
   });
 
   const shouldRenderCamera = isFocused && hasPermission && isAppActive && cameraMountReady;
@@ -457,30 +541,42 @@ const ScanScreen = ({ navigation }) => {
       {/* Clean full-screen HUD overlay (no abutting semi-transparent boxes / no Retina seams) */}
       <View style={styles.hudOverlay} pointerEvents="box-none">
         {/* Top Controls */}
-        <View style={[styles.topBar, { paddingTop: Math.max(insets.top + 12, 20) }]}>
-          <TouchableOpacity
+        <View
+          style={[
+            styles.topBar,
+            {
+              paddingTop: Math.max(insets.top + 12, 20),
+              paddingHorizontal: horizontalPadding,
+            },
+          ]}
+        >
+          <PressableScale
             style={[styles.controlPill, torchOn && styles.controlPillActive]}
             onPress={() => setTorchOn((prev) => !prev)}
-            activeOpacity={0.8}
+            scaleTo={0.94}
+            accessibilityRole="button"
+            accessibilityLabel={torchOn ? 'Apagar linterna' : 'Encender linterna'}
           >
             <Feather
               name={torchOn ? 'zap' : 'zap-off'}
-              size={16}
+              size={15}
               color={torchOn ? colors.premium.dark : colors.white}
             />
             <Text style={[styles.controlPillText, torchOn && styles.controlPillTextActive]}>
-              {torchOn ? 'Linterna ON' : 'Linterna'}
+              Linterna
             </Text>
-          </TouchableOpacity>
+          </PressableScale>
 
-          <TouchableOpacity
+          <PressableScale
             style={styles.controlPill}
             onPress={openManualModal}
-            activeOpacity={0.8}
+            scaleTo={0.94}
+            accessibilityRole="button"
+            accessibilityLabel="Ingresar código manual"
           >
-            <Feather name="edit-3" size={16} color={colors.white} />
-            <Text style={styles.controlPillText}>Código manual</Text>
-          </TouchableOpacity>
+            <Feather name="edit-3" size={15} color={colors.white} />
+            <Text style={styles.controlPillText}>Manual</Text>
+          </PressableScale>
         </View>
 
         {/* Center Reticle or Error / Loading state */}
@@ -488,38 +584,56 @@ const ScanScreen = ({ navigation }) => {
           {cameraError ? (
             <View style={styles.cameraErrorCard}>
               <Feather name="alert-circle" size={28} color={colors.status.warning} />
-              <Text style={styles.cameraErrorTitle}>No pudimos activar la cámara</Text>
+              <Text style={styles.cameraErrorTitle}>Cámara no disponible</Text>
               <Text style={styles.cameraErrorText}>{cameraError}</Text>
-              <TouchableOpacity
+              <PressableScale
                 style={styles.retryCameraBtn}
                 onPress={handleRetryCamera}
-                activeOpacity={0.85}
+                scaleTo={0.96}
               >
                 <Feather name="refresh-cw" size={15} color={colors.white} />
-                <Text style={styles.retryCameraText}>Reintentar cámara</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
+                <Text style={styles.retryCameraText}>Reintentar</Text>
+              </PressableScale>
+              <PressableScale
                 style={styles.fallbackManualBtn}
                 onPress={openManualModal}
-                activeOpacity={0.8}
+                scaleTo={0.96}
               >
-                <Text style={styles.fallbackManualText}>Ingresar código manualmente</Text>
-              </TouchableOpacity>
+                <Text style={styles.fallbackManualText}>Código manual</Text>
+              </PressableScale>
             </View>
           ) : (
             <View style={styles.reticleContainer} pointerEvents="none">
-              <View style={styles.reticleFrame}>
+              <Animated.View
+                style={[
+                  styles.reticleFrame,
+                  {
+                    width: reticleWidth,
+                    height: reticleHeight,
+                    transform: [{ scale: lockScaleAnim }],
+                  },
+                  lockDetected && styles.reticleFrameLocked,
+                ]}
+              >
+                {/* Instant emerald lock flash fill */}
+                <Animated.View
+                  style={[
+                    styles.lockFlashOverlay,
+                    { opacity: lockFlashAnim },
+                  ]}
+                  pointerEvents="none"
+                />
+
                 {/* Four aligned emerald corner brackets */}
-                <View style={[styles.corner, styles.cornerTL]} />
-                <View style={[styles.corner, styles.cornerTR]} />
-                <View style={[styles.corner, styles.cornerBL]} />
-                <View style={[styles.corner, styles.cornerBR]} />
+                <View style={[styles.corner, styles.cornerTL, lockDetected && styles.cornerLocked]} />
+                <View style={[styles.corner, styles.cornerTR, lockDetected && styles.cornerLocked]} />
+                <View style={[styles.corner, styles.cornerBL, lockDetected && styles.cornerLocked]} />
+                <View style={[styles.corner, styles.cornerBR, lockDetected && styles.cornerLocked]} />
 
                 {/* Loading indicator while native camera warms up */}
                 {!cameraReady ? (
                   <View style={styles.cameraWarmupWrap}>
                     <ActivityIndicator size="small" color="#4ADE80" />
-                    <Text style={styles.cameraWarmupText}>Iniciando cámara...</Text>
                   </View>
                 ) : (
                   !scanned &&
@@ -532,28 +646,31 @@ const ScanScreen = ({ navigation }) => {
                     />
                   )
                 )}
-              </View>
+              </Animated.View>
             </View>
           )}
         </View>
 
         {/* Bottom Status Pill (tab bar already consumes bottom safe area) */}
         <View style={styles.bottomBar}>
-          {scanned ? (
-            <TouchableOpacity
+          {lockDetected ? (
+            <View style={styles.detectedPill}>
+              <Feather name="check-circle" size={15} color={colors.white} />
+              <Text style={styles.detectedPillText}>Código detectado</Text>
+            </View>
+          ) : scanned ? (
+            <PressableScale
               style={styles.resetPill}
               onPress={() => setScanned(false)}
-              activeOpacity={0.85}
+              scaleTo={0.95}
             >
               <Feather name="refresh-cw" size={15} color={colors.white} />
-              <Text style={styles.bottomPillText}>Escanear otro producto</Text>
-            </TouchableOpacity>
+              <Text style={styles.bottomPillText}>Escanear otro</Text>
+            </PressableScale>
           ) : (
             <View style={styles.bottomPill}>
-              <Feather name="maximize" size={15} color={colors.primaryLight} />
-              <Text style={styles.bottomPillText} numberOfLines={2}>
-                Apunta al código de barras dentro del marco
-              </Text>
+              <Feather name="maximize" size={14} color={colors.primaryLight} />
+              <Text style={styles.bottomPillText}>Centra el código</Text>
             </View>
           )}
         </View>
@@ -586,17 +703,16 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: spacing.md,
     paddingBottom: spacing.md,
-    backgroundColor: 'rgba(2, 6, 23, 0.42)',
+    backgroundColor: 'rgba(2, 6, 23, 0.36)',
   },
   controlPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
+    gap: 6,
     backgroundColor: 'rgba(15, 23, 42, 0.72)',
     paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingVertical: 9,
     borderRadius: radii.full,
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.22)',
@@ -625,18 +741,32 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   reticleFrame: {
-    width: VIEWFINDER_WIDTH,
-    height: VIEWFINDER_HEIGHT,
     borderRadius: CORNER_RADIUS,
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.32)',
     backgroundColor: 'rgba(2, 6, 23, 0.14)',
+  },
+  reticleFrameLocked: {
+    borderWidth: 2,
+    borderColor: '#4ADE80',
+    shadowColor: '#4ADE80',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.9,
+    shadowRadius: 16,
+  },
+  lockFlashOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: CORNER_RADIUS - 1,
+    backgroundColor: 'rgba(74, 222, 128, 0.28)',
   },
   corner: {
     position: 'absolute',
     width: CORNER_SIZE,
     height: CORNER_SIZE,
     borderColor: '#4ADE80',
+  },
+  cornerLocked: {
+    borderColor: '#86EFAC',
   },
   cornerTL: {
     top: -2,
@@ -680,12 +810,6 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    gap: 8,
-  },
-  cameraWarmupText: {
-    ...typography.caption,
-    color: 'rgba(255, 255, 255, 0.85)',
-    fontWeight: '600',
   },
   cameraErrorCard: {
     width: '100%',
@@ -739,27 +863,44 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.md,
-    backgroundColor: 'rgba(2, 6, 23, 0.42)',
+    backgroundColor: 'rgba(2, 6, 23, 0.36)',
   },
   bottomPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    maxWidth: '100%',
     backgroundColor: 'rgba(15, 23, 42, 0.82)',
     paddingHorizontal: 16,
-    paddingVertical: 11,
+    paddingVertical: 10,
     borderRadius: radii.full,
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.16)',
+  },
+  detectedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: colors.primary,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+    ...shadows.md,
+  },
+  detectedPillText: {
+    ...typography.caption,
+    color: colors.white,
+    fontWeight: '700',
+    fontSize: 13,
   },
   resetPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     backgroundColor: colors.primary,
-    paddingHorizontal: 20,
-    paddingVertical: 12,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
     borderRadius: radii.full,
   },
   bottomPillText: {
@@ -767,7 +908,6 @@ const styles = StyleSheet.create({
     color: colors.white,
     fontWeight: '600',
     fontSize: 13,
-    flexShrink: 1,
   },
   // Modal styles
   modalBackdrop: {
@@ -783,6 +923,11 @@ const styles = StyleSheet.create({
     paddingTop: spacing.sm + 4,
     paddingBottom: spacing.xl,
   },
+  modalSheetTablet: {
+    width: '100%',
+    maxWidth: 520,
+    alignSelf: 'center',
+  },
   modalHandle: {
     width: 40,
     height: 4,
@@ -795,7 +940,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 6,
+    marginBottom: spacing.md,
   },
   modalTitle: {
     ...typography.h3,
@@ -808,12 +953,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surfaceAlt,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  modalSubtitle: {
-    ...typography.caption,
-    color: colors.text.secondary,
-    marginBottom: spacing.md,
-    lineHeight: 19,
   },
   modalInputWrap: {
     flexDirection: 'row',
@@ -862,14 +1001,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     padding: spacing.lg,
   },
-  loadingLabel: {
-    ...typography.body,
-    color: colors.text.secondary,
-    marginTop: spacing.md,
-  },
   permissionCard: {
     width: '100%',
-    maxWidth: 420,
+    maxWidth: 400,
     backgroundColor: colors.surface,
     borderRadius: radii.xl,
     padding: spacing.lg,
@@ -879,9 +1013,9 @@ const styles = StyleSheet.create({
     ...shadows.md,
   },
   permissionIconCircle: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
+    width: 64,
+    height: 64,
+    borderRadius: 32,
     backgroundColor: colors.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
@@ -891,15 +1025,13 @@ const styles = StyleSheet.create({
     ...typography.h2,
     color: colors.text.primary,
     textAlign: 'center',
-    marginBottom: spacing.sm,
+    marginBottom: spacing.xs + 2,
   },
   permissionBody: {
     ...typography.body,
     color: colors.text.secondary,
     textAlign: 'center',
-    lineHeight: 22,
     marginBottom: spacing.lg,
-    fontSize: 15,
   },
   permissionPrimaryBtn: {
     width: '100%',
@@ -942,11 +1074,11 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    padding: spacing.lg,
+    paddingVertical: spacing.lg,
   },
   webCard: {
     width: '100%',
-    maxWidth: 480,
+    maxWidth: 460,
     backgroundColor: colors.surface,
     borderRadius: radii.xl,
     padding: spacing.lg,
@@ -955,9 +1087,9 @@ const styles = StyleSheet.create({
     ...shadows.md,
   },
   webIconCircle: {
-    width: 62,
-    height: 62,
-    borderRadius: 31,
+    width: 60,
+    height: 60,
+    borderRadius: 30,
     backgroundColor: colors.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
@@ -968,14 +1100,13 @@ const styles = StyleSheet.create({
     ...typography.h2,
     color: colors.text.primary,
     textAlign: 'center',
-    marginBottom: spacing.xs + 2,
+    marginBottom: spacing.xs,
   },
   webSubtitle: {
     ...typography.body,
     color: colors.text.secondary,
     textAlign: 'center',
     fontSize: 14,
-    lineHeight: 21,
     marginBottom: spacing.lg,
   },
   webInputWrap: {
@@ -986,7 +1117,7 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     borderRadius: radii.md,
     paddingHorizontal: spacing.md,
-    height: 50,
+    height: 48,
     gap: 10,
     marginBottom: spacing.sm + 2,
   },
@@ -1000,7 +1131,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.primary,
-    paddingVertical: 14,
+    paddingVertical: 13,
     borderRadius: radii.md,
     gap: 8,
     marginBottom: spacing.lg,
@@ -1017,7 +1148,7 @@ const styles = StyleSheet.create({
     paddingTop: spacing.md,
   },
   samplesHeading: {
-    ...typography.caption,
+    ...typography.micro,
     color: colors.text.secondary,
     fontWeight: '700',
     textTransform: 'uppercase',

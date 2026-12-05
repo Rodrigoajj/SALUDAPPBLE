@@ -3,7 +3,6 @@ import {
   View,
   Text,
   StyleSheet,
-  TouchableOpacity,
   ScrollView,
   Linking,
   Alert,
@@ -16,6 +15,18 @@ import { Feather } from '@expo/vector-icons';
 import { colors, spacing, radii, shadows, typography } from '../styles/theme';
 import { useApp } from '../context/AppContext';
 import { PROFILE_OPTIONS } from '../services/ProfileService';
+import { useResponsive, PressableScale } from '../utils/responsive';
+
+const SHORT_PROFILE_LABELS = {
+  diabetic: 'Diabético',
+  hypertensive: 'Bajo en sodio',
+  celiac: 'Sin gluten',
+  lactoseIntolerant: 'Sin lactosa',
+  vegan: 'Vegano',
+  sensitiveSkin: 'Piel sensible',
+  pregnancy: 'Embarazo',
+  athlete: 'Deportista',
+};
 
 const showFeedback = (title, message) => {
   if (Platform.OS === 'web' && typeof window !== 'undefined' && window.alert) {
@@ -28,6 +39,8 @@ const showFeedback = (title, message) => {
 const SettingsScreen = ({ navigation }) => {
   const {
     isPremium,
+    isDevProMode,
+    setDevProMode,
     subscriptionLoading,
     presentPaywall,
     restorePurchases,
@@ -36,8 +49,10 @@ const SettingsScreen = ({ navigation }) => {
     updateProfile,
   } = useApp();
 
+  const { horizontalPadding, containerStyle } = useResponsive();
   const [actionLoading, setActionLoading] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [devToggleBusy, setDevToggleBusy] = useState(false);
 
   const appVersion = Constants.expoConfig?.version || '1.0.0';
   const buildNumber =
@@ -56,10 +71,10 @@ const SettingsScreen = ({ navigation }) => {
       if (supported) {
         await Linking.openURL(url);
       } else {
-        showFeedback('No se pudo abrir el enlace', `Puedes acceder directamente en: ${url}`);
+        showFeedback('No se pudo abrir el enlace', url);
       }
     } catch (error) {
-      showFeedback('Error', `No se pudo abrir el enlace: ${url}`);
+      showFeedback('Error', `No se pudo abrir: ${url}`);
     }
   };
 
@@ -70,21 +85,21 @@ const SettingsScreen = ({ navigation }) => {
       const result = await presentPaywall();
       if (result?.success) {
         showFeedback(
-          '¡Bienvenido a SaludAppble Pro!',
-          'Tu suscripción está activa. Ya tienes acceso completo al análisis avanzado.'
+          'SaludAppble Pro activo',
+          'Ya tienes acceso completo al análisis avanzado.'
         );
       } else if (result?.cancelled) {
         // User dismissed paywall cleanly
       } else if (result?.unavailable) {
         showFeedback(
-          'Suscripción no disponible aquí',
-          'Las compras de SaludAppble Pro están disponibles en la app instalada desde App Store o Google Play.'
+          'No disponible aquí',
+          'Disponible en la app instalada desde App Store o Google Play.'
         );
       } else if (result?.error) {
-        showFeedback('No se pudo abrir la suscripción', result.error);
+        showFeedback('No se pudo abrir', result.error);
       }
     } catch (error) {
-      showFeedback('Error', 'Ocurrió un problema al abrir las opciones de suscripción.');
+      showFeedback('Error', 'No se pudieron abrir las opciones de suscripción.');
     } finally {
       setActionLoading(false);
     }
@@ -98,7 +113,7 @@ const SettingsScreen = ({ navigation }) => {
       if (result?.unavailable) {
         showFeedback(
           'Gestionar suscripción',
-          'Puedes administrar o cancelar tu suscripción directamente desde los ajustes de tu cuenta en App Store o Google Play.'
+          'Administra tu plan desde los ajustes de App Store o Google Play.'
         );
       } else if (result && result.success === false && result.error) {
         showFeedback('No se pudo abrir', result.error);
@@ -106,7 +121,7 @@ const SettingsScreen = ({ navigation }) => {
     } catch (error) {
       showFeedback(
         'Gestionar suscripción',
-        'Administra tu suscripción desde los ajustes de App Store o Google Play.'
+        'Administra tu plan desde App Store o Google Play.'
       );
     } finally {
       setActionLoading(false);
@@ -122,22 +137,30 @@ const SettingsScreen = ({ navigation }) => {
         result === true || (Boolean(result?.success) && Boolean(result?.isPremium));
 
       if (restoredActive) {
-        showFeedback(
-          'Compras restauradas',
-          'Tu suscripción SaludAppble Pro ha sido restaurada correctamente.'
-        );
+        showFeedback('Compras restauradas', 'Tu plan SaludAppble Pro está activo.');
       } else if (result?.error) {
         showFeedback('No se pudo restaurar', result.error);
       } else {
-        showFeedback(
-          'Sin compras activas',
-          'No encontramos una suscripción activa asociada a esta cuenta.'
-        );
+        showFeedback('Sin compras activas', 'No encontramos una suscripción activa.');
       }
     } catch (error) {
-      showFeedback('Error', 'Ocurrió un problema al restaurar tus compras.');
+      showFeedback('Error', 'No se pudieron restaurar tus compras.');
     } finally {
       setRestoring(false);
+    }
+  };
+
+  const handleToggleDevPro = async (nextValue) => {
+    if (!__DEV__ || devToggleBusy || typeof setDevProMode !== 'function') return;
+    setDevToggleBusy(true);
+    try {
+      await setDevProMode(Boolean(nextValue));
+    } catch (error) {
+      if (__DEV__) {
+        console.warn('[SettingsScreen] Error toggling dev Pro mode:', error);
+      }
+    } finally {
+      setDevToggleBusy(false);
     }
   };
 
@@ -145,240 +168,335 @@ const SettingsScreen = ({ navigation }) => {
     updateProfile({ [key]: nextValue });
   };
 
-  const renderLinkRow = ({ icon, title, subtitle, onPress, isLast = false, showChevron = true }) => {
-    const Wrapper = onPress ? TouchableOpacity : View;
+  const renderLinkRow = ({
+    icon,
+    title,
+    rightValue,
+    onPress,
+    isLast = false,
+    showChevron = true,
+  }) => {
+    const content = (
+      <>
+        <View style={styles.rowIconWrap}>
+          <Feather name={icon} size={17} color={colors.primaryDark} />
+        </View>
+        <Text style={styles.rowTitle} numberOfLines={1}>
+          {title}
+        </Text>
+        {Boolean(rightValue) && (
+          <Text style={styles.rowRightValue} numberOfLines={1}>
+            {rightValue}
+          </Text>
+        )}
+        {showChevron && <Feather name="chevron-right" size={17} color={colors.text.light} />}
+      </>
+    );
+
+    if (!onPress) {
+      return (
+        <View style={[styles.rowItem, !isLast && styles.rowBorder]}>
+          {content}
+        </View>
+      );
+    }
+
     return (
-      <Wrapper
+      <PressableScale
         style={[styles.rowItem, !isLast && styles.rowBorder]}
         onPress={onPress}
-        activeOpacity={0.75}
+        scaleTo={0.985}
       >
-        <View style={styles.rowIconWrap}>
-          <Feather name={icon} size={18} color={colors.primaryDark} />
-        </View>
-        <View style={styles.rowTextWrap}>
-          <Text style={styles.rowTitle}>{title}</Text>
-          {Boolean(subtitle) && <Text style={styles.rowSubtitle}>{subtitle}</Text>}
-        </View>
-        {showChevron && <Feather name="chevron-right" size={18} color={colors.text.light} />}
-      </Wrapper>
+        {content}
+      </PressableScale>
     );
   };
 
   return (
     <ScrollView
       style={styles.container}
-      contentContainerStyle={styles.scrollContent}
+      contentContainerStyle={[
+        styles.scrollContent,
+        containerStyle,
+        { paddingHorizontal: horizontalPadding },
+      ]}
       showsVerticalScrollIndicator={false}
     >
-      {/* Subscription Hero Card */}
-      <View style={[styles.subCard, isPremium && styles.subCardPremium]}>
-        <View style={styles.subCardHeader}>
-          <View
-            style={[
-              styles.subIconCircle,
-              isPremium && styles.subIconCirclePremium,
-            ]}
-          >
-            <Feather
-              name={isPremium ? 'award' : 'star'}
-              size={22}
-              color={isPremium ? colors.premium.accent : colors.primary}
-            />
-          </View>
-          <View style={styles.subHeaderText}>
-            <View style={styles.subStatusRow}>
-              <Text style={[styles.subTitle, isPremium && styles.subTitlePremium]}>
-                {isPremium ? 'SaludAppble Pro Activo' : 'Plan Gratuito'}
-              </Text>
-              {subscriptionLoading && (
-                <ActivityIndicator
-                  size="small"
-                  color={isPremium ? colors.premium.textLight : colors.primary}
-                />
-              )}
-            </View>
-            <Text style={[styles.subSubtitle, isPremium && styles.subSubtitlePremium]}>
-              {isPremium
-                ? 'Acceso completo al análisis detallado de ingredientes y alertas avanzadas.'
-                : 'Desbloquea análisis avanzado, alertas críticas y recomendaciones personalizadas.'}
-            </Text>
-          </View>
-        </View>
+      {/* Suscripción */}
+      <View style={styles.sectionBlock}>
+        <Text style={styles.sectionHeading}>Suscripción</Text>
 
-        <TouchableOpacity
-          style={[
-            styles.subPrimaryBtn,
-            isPremium && styles.subPrimaryBtnPremium,
-            actionLoading && styles.btnDisabled,
-          ]}
-          onPress={isPremium ? handleManageSubscription : handleUpgrade}
-          disabled={actionLoading}
-          activeOpacity={0.85}
-        >
-          {actionLoading ? (
-            <ActivityIndicator
-              size="small"
-              color={isPremium ? colors.premium.dark : colors.white}
-            />
-          ) : (
-            <>
+        <View style={[styles.subCard, isPremium && styles.subCardPremium]}>
+          <View style={styles.subCardHeader}>
+            <View
+              style={[
+                styles.subIconCircle,
+                isPremium && styles.subIconCirclePremium,
+              ]}
+            >
               <Feather
-                name={isPremium ? 'credit-card' : 'zap'}
-                size={16}
+                name={isPremium ? 'award' : 'star'}
+                size={21}
+                color={isPremium ? colors.premium.accent : colors.primary}
+              />
+            </View>
+            <View style={styles.subHeaderText}>
+              <View style={styles.subStatusRow}>
+                <Text style={[styles.subTitle, isPremium && styles.subTitlePremium]}>
+                  {isPremium ? 'SaludAppble Pro' : 'Plan Gratuito'}
+                </Text>
+                {subscriptionLoading ? (
+                  <ActivityIndicator
+                    size="small"
+                    color={isPremium ? colors.premium.textLight : colors.primary}
+                  />
+                ) : (
+                  isPremium && (
+                    <View style={styles.activeProPill}>
+                      <Text style={styles.activeProPillText}>
+                        {__DEV__ && isDevProMode ? 'PRUEBA' : 'ACTIVO'}
+                      </Text>
+                    </View>
+                  )
+                )}
+              </View>
+              <Text style={[styles.subSubtitle, isPremium && styles.subSubtitlePremium]}>
+                {isPremium
+                  ? 'Análisis IA y alternativas limpias desbloqueados.'
+                  : 'Desbloquea análisis IA y alternativas más limpias.'}
+              </Text>
+            </View>
+          </View>
+
+          <PressableScale
+            style={[
+              styles.subPrimaryBtn,
+              isPremium && styles.subPrimaryBtnPremium,
+              actionLoading && styles.btnDisabled,
+            ]}
+            onPress={isPremium ? handleManageSubscription : handleUpgrade}
+            disabled={actionLoading}
+            scaleTo={0.97}
+          >
+            {actionLoading ? (
+              <ActivityIndicator
+                size="small"
                 color={isPremium ? colors.premium.dark : colors.white}
               />
-              <Text
-                style={[
-                  styles.subPrimaryBtnText,
-                  isPremium && styles.subPrimaryBtnTextPremium,
-                ]}
-              >
-                {isPremium ? 'Gestionar Suscripción' : 'Mejorar a SaludAppble Pro'}
-              </Text>
-            </>
-          )}
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[
-            styles.restoreBtn,
-            isPremium && styles.restoreBtnPremium,
-          ]}
-          onPress={handleRestorePurchases}
-          disabled={restoring}
-          activeOpacity={0.78}
-        >
-          {restoring ? (
-            <ActivityIndicator
-              size="small"
-              color={isPremium ? colors.premium.textLight : colors.primaryDark}
-            />
-          ) : (
-            <Feather
-              name="refresh-cw"
-              size={14}
-              color={isPremium ? colors.premium.textLight : colors.primaryDark}
-            />
-          )}
-          <Text
-            style={[
-              styles.restoreBtnText,
-              isPremium && styles.restoreBtnTextPremium,
-            ]}
-          >
-            {restoring ? 'Restaurando compras...' : 'Restaurar Compras'}
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Mi Perfil de Salud */}
-      <View style={styles.sectionBlock}>
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionHeading}>Mi Perfil de Salud</Text>
-          <View style={styles.activeBadge}>
-            <Text style={styles.activeBadgeText}>
-              {activeProfileCount === 0
-                ? 'Sin filtros'
-                : `${activeProfileCount} activo${activeProfileCount > 1 ? 's' : ''}`}
-            </Text>
-          </View>
-        </View>
-        <Text style={styles.sectionHint}>
-          Activa tus objetivos o sensibilidades para resaltar alertas en cada producto escaneado.
-        </Text>
-
-        <View style={styles.cardGroup}>
-          {PROFILE_OPTIONS.map((option, index) => {
-            const isEnabled = Boolean(userProfile?.[option.key]);
-            const isLast = index === PROFILE_OPTIONS.length - 1;
-            return (
-              <TouchableOpacity
-                key={option.key}
-                style={[styles.profileRow, !isLast && styles.rowBorder]}
-                onPress={() => handleToggleProfile(option.key, !isEnabled)}
-                activeOpacity={0.78}
-              >
-                <View
+            ) : (
+              <>
+                <Feather
+                  name={isPremium ? 'credit-card' : 'zap'}
+                  size={16}
+                  color={isPremium ? colors.premium.dark : colors.white}
+                />
+                <Text
                   style={[
-                    styles.profileIconWrap,
-                    isEnabled && styles.profileIconWrapActive,
+                    styles.subPrimaryBtnText,
+                    isPremium && styles.subPrimaryBtnTextPremium,
                   ]}
                 >
-                  <Feather
-                    name={option.icon || 'check-circle'}
-                    size={17}
-                    color={isEnabled ? colors.white : colors.primaryDark}
-                  />
-                </View>
+                  {isPremium ? 'Gestionar Suscripción' : 'Mejorar a Pro'}
+                </Text>
+              </>
+            )}
+          </PressableScale>
 
-                <View style={styles.rowTextWrap}>
-                  <Text style={styles.rowTitle}>{option.label}</Text>
-                  {Boolean(option.description) && (
-                    <Text style={styles.rowSubtitle}>{option.description}</Text>
-                  )}
-                </View>
+          <PressableScale
+            style={[
+              styles.restoreBtn,
+              isPremium && styles.restoreBtnPremium,
+            ]}
+            onPress={handleRestorePurchases}
+            disabled={restoring}
+            scaleTo={0.98}
+          >
+            {restoring ? (
+              <ActivityIndicator
+                size="small"
+                color={isPremium ? colors.premium.textLight : colors.primaryDark}
+              />
+            ) : (
+              <Feather
+                name="refresh-cw"
+                size={13}
+                color={isPremium ? colors.premium.textLight : colors.primaryDark}
+              />
+            )}
+            <Text
+              style={[
+                styles.restoreBtnText,
+                isPremium && styles.restoreBtnTextPremium,
+              ]}
+            >
+              {restoring ? 'Restaurando...' : 'Restaurar Compras'}
+            </Text>
+          </PressableScale>
+        </View>
 
-                <Switch
-                  value={isEnabled}
-                  onValueChange={(val) => handleToggleProfile(option.key, val)}
-                  trackColor={{ false: colors.border, true: colors.primary }}
-                  thumbColor={colors.white}
-                  ios_backgroundColor={colors.border}
-                />
-              </TouchableOpacity>
+        {/* Dev Pro Testing Mode Card (strictly __DEV__ only) */}
+        {__DEV__ && (
+          <PressableScale
+            style={[styles.devProCard, isDevProMode && styles.devProCardActive]}
+            onPress={() => handleToggleDevPro(!isDevProMode)}
+            disabled={devToggleBusy}
+            scaleTo={0.985}
+          >
+            <View
+              style={[
+                styles.devProIconWrap,
+                isDevProMode && styles.devProIconWrapActive,
+              ]}
+            >
+              <Feather
+                name="zap"
+                size={17}
+                color={isDevProMode ? colors.white : colors.primaryDark}
+              />
+            </View>
+            <View style={styles.devProTextWrap}>
+              <View style={styles.devProTitleRow}>
+                <Text style={styles.devProTitle}>Modo Pro (Prueba)</Text>
+                <View
+                  style={[
+                    styles.devStatusPill,
+                    isDevProMode && styles.devStatusPillActive,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.devStatusPillText,
+                      isDevProMode && styles.devStatusPillTextActive,
+                    ]}
+                  >
+                    {isDevProMode ? 'ON' : 'OFF'}
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.devProSubtitle} numberOfLines={1}>
+                Análisis IA activo en modo desarrollo
+              </Text>
+            </View>
+            <Switch
+              value={Boolean(isDevProMode)}
+              onValueChange={handleToggleDevPro}
+              disabled={devToggleBusy}
+              trackColor={{ false: colors.border, true: colors.primary }}
+              thumbColor={colors.white}
+              ios_backgroundColor={colors.border}
+            />
+          </PressableScale>
+        )}
+      </View>
+
+      {/* Perfil de Salud — Compact 2-column tappable chip grid */}
+      <View style={styles.sectionBlock}>
+        <View style={styles.sectionHeaderRow}>
+          <Text style={[styles.sectionHeading, styles.sectionHeadingInline]}>Perfil de Salud</Text>
+          {activeProfileCount > 0 && (
+            <View style={styles.activeBadge}>
+              <Text style={styles.activeBadgeText}>
+                {activeProfileCount} {activeProfileCount === 1 ? 'activo' : 'activos'}
+              </Text>
+            </View>
+          )}
+        </View>
+
+        <View style={styles.profileGrid}>
+          {PROFILE_OPTIONS.map((option) => {
+            const isEnabled = Boolean(userProfile?.[option.key]);
+            const shortLabel = SHORT_PROFILE_LABELS[option.key] || option.label;
+            return (
+              <PressableScale
+                key={option.key}
+                style={[
+                  styles.profileChip,
+                  isEnabled && styles.profileChipActive,
+                ]}
+                onPress={() => handleToggleProfile(option.key, !isEnabled)}
+                scaleTo={0.96}
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: isEnabled }}
+              >
+                <View style={styles.profileChipTop}>
+                  <View
+                    style={[
+                      styles.profileChipIcon,
+                      isEnabled && styles.profileChipIconActive,
+                    ]}
+                  >
+                    <Feather
+                      name={option.icon || 'check-circle'}
+                      size={15}
+                      color={isEnabled ? colors.white : colors.primaryDark}
+                    />
+                  </View>
+                  <View
+                    style={[
+                      styles.profileCheckDot,
+                      isEnabled && styles.profileCheckDotActive,
+                    ]}
+                  >
+                    {isEnabled && <Feather name="check" size={10} color={colors.white} />}
+                  </View>
+                </View>
+                <Text
+                  style={[
+                    styles.profileChipLabel,
+                    isEnabled && styles.profileChipLabelActive,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {shortLabel}
+                </Text>
+              </PressableScale>
             );
           })}
         </View>
       </View>
 
-      {/* Legal y Transparencia */}
+      {/* Legal */}
       <View style={styles.sectionBlock}>
-        <Text style={styles.sectionHeading}>Legal y Transparencia</Text>
+        <Text style={styles.sectionHeading}>Legal</Text>
         <View style={styles.cardGroup}>
           {renderLinkRow({
             icon: 'shield',
             title: 'Política de Privacidad',
-            subtitle: 'Almacenamiento local, cámara y compras',
             onPress: () => navigation.navigate('Legal', { doc: 'privacy' }),
           })}
           {renderLinkRow({
             icon: 'file-text',
-            title: 'Términos de Uso (EULA)',
-            subtitle: 'Suscripciones auto-renovables y licencia',
+            title: 'Términos (EULA)',
             onPress: () => navigation.navigate('Legal', { doc: 'terms' }),
           })}
           {renderLinkRow({
             icon: 'info',
-            title: 'Aviso Médico y Fuentes de Datos',
-            subtitle: 'Open Food Facts, Open Beauty Facts y OpenFDA/DailyMed',
+            title: 'Aviso Médico',
             onPress: () => navigation.navigate('Legal', { doc: 'disclaimer' }),
             isLast: true,
           })}
         </View>
       </View>
 
-      {/* Acerca de Errejota SpA */}
+      {/* Acerca de */}
       <View style={styles.sectionBlock}>
-        <Text style={styles.sectionHeading}>Acerca de Errejota SpA</Text>
+        <Text style={styles.sectionHeading}>Acerca de</Text>
         <View style={styles.cardGroup}>
           {renderLinkRow({
             icon: 'layers',
-            title: 'Versión de la App',
-            subtitle: `v${appVersion} (Build ${buildNumber})`,
+            title: 'Versión',
+            rightValue: `v${appVersion} (${buildNumber})`,
             showChevron: false,
           })}
           {renderLinkRow({
             icon: 'mail',
-            title: 'Soporte y Contacto',
-            subtitle: 'founder@errejota.tech',
+            title: 'Soporte',
             onPress: () =>
               openUrl('mailto:founder@errejota.tech?subject=Soporte%20SaludAppble'),
           })}
           {renderLinkRow({
             icon: 'globe',
-            title: 'Sitio web',
-            subtitle: 'https://errejota.tech',
+            title: 'Errejota SpA',
             onPress: () => openUrl('https://errejota.tech'),
             isLast: true,
           })}
@@ -388,17 +506,16 @@ const SettingsScreen = ({ navigation }) => {
       {/* Developer Tools strictly gated to __DEV__ */}
       {__DEV__ && (
         <View style={styles.sectionBlock}>
-          <Text style={styles.sectionHeading}>Herramientas de Desarrollo</Text>
+          <Text style={styles.sectionHeading}>Desarrollo</Text>
           <View style={styles.cardGroup}>
             {renderLinkRow({
               icon: 'cpu',
-              title: 'Ejecutar Prueba de Estrés IA',
-              subtitle: 'Solo modo desarrollo (__DEV__)',
+              title: 'Prueba de Estrés IA',
               isLast: true,
               onPress: () => {
                 Alert.alert(
-                  'Iniciar Prueba de Estrés',
-                  'Esto ejecutará una simulación local en consola.',
+                  'Prueba de Estrés IA',
+                  'Ejecutar simulación local en consola.',
                   [
                     { text: 'Cancelar', style: 'cancel' },
                     {
@@ -409,7 +526,7 @@ const SettingsScreen = ({ navigation }) => {
                           const results = await runStressTest();
                           Alert.alert(
                             'Prueba Finalizada',
-                            `Éxitos: ${results.successCount}\nFallos: ${results.failureCount}\nVerificados: ${results.verifiedCount}\nTiempo Total: ${results.totalTime}ms`
+                            `Éxitos: ${results.successCount}\nFallos: ${results.failureCount}\nVerificados: ${results.verifiedCount}\nTiempo: ${results.totalTime}ms`
                           );
                         } catch (error) {
                           Alert.alert('Error', error.message);
@@ -425,9 +542,7 @@ const SettingsScreen = ({ navigation }) => {
       )}
 
       <View style={styles.footer}>
-        <Text style={styles.footerText}>
-          SaludAppble © 2026 Errejota SpA · Valdivia, Chile
-        </Text>
+        <Text style={styles.footerText}>SaludAppble · Errejota SpA</Text>
       </View>
     </ScrollView>
   );
@@ -439,15 +554,47 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
   },
   scrollContent: {
-    padding: spacing.md,
+    paddingTop: spacing.md,
     paddingBottom: spacing.xl + 8,
+  },
+  // Sections
+  sectionBlock: {
+    marginBottom: spacing.lg,
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: spacing.sm,
+  },
+  sectionHeading: {
+    ...typography.micro,
+    color: colors.text.secondary,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 0.8,
+    marginBottom: spacing.sm,
+    marginLeft: 4,
+  },
+  sectionHeadingInline: {
+    marginBottom: 0,
+  },
+  activeBadge: {
+    backgroundColor: colors.primarySoft,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: radii.full,
+  },
+  activeBadgeText: {
+    ...typography.micro,
+    color: colors.primaryDark,
+    fontWeight: '700',
   },
   // Subscription card
   subCard: {
     backgroundColor: colors.surface,
     borderRadius: radii.xl,
-    padding: spacing.md + 4,
-    marginBottom: spacing.lg,
+    padding: spacing.md + 2,
     borderWidth: 1,
     borderColor: colors.border,
     ...shadows.md,
@@ -458,17 +605,17 @@ const styles = StyleSheet.create({
   },
   subCardHeader: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     marginBottom: spacing.md,
   },
   subIconCircle: {
-    width: 46,
-    height: 46,
+    width: 44,
+    height: 44,
     borderRadius: radii.md,
     backgroundColor: colors.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: spacing.md,
+    marginRight: spacing.md - 2,
   },
   subIconCirclePremium: {
     backgroundColor: colors.premium.mid,
@@ -485,15 +632,26 @@ const styles = StyleSheet.create({
   subTitle: {
     ...typography.h3,
     color: colors.text.primary,
-    marginBottom: 3,
+    marginBottom: 2,
   },
   subTitlePremium: {
     color: colors.white,
   },
+  activeProPill: {
+    backgroundColor: colors.premium.accentSoft,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: radii.full,
+  },
+  activeProPillText: {
+    ...typography.micro,
+    color: '#92400E',
+    fontWeight: '800',
+    fontSize: 10,
+  },
   subSubtitle: {
     ...typography.caption,
     color: colors.text.secondary,
-    lineHeight: 19,
   },
   subSubtitlePremium: {
     color: colors.premium.textLight,
@@ -503,7 +661,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.primary,
-    paddingVertical: 13,
+    paddingVertical: 12,
     borderRadius: radii.md,
     gap: 8,
     marginBottom: spacing.sm,
@@ -526,7 +684,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 10,
+    paddingVertical: 9,
     borderRadius: radii.md,
     backgroundColor: colors.surfaceAlt,
     gap: 7,
@@ -542,44 +700,133 @@ const styles = StyleSheet.create({
   restoreBtnTextPremium: {
     color: colors.premium.textLight,
   },
-  // Sections
-  sectionBlock: {
-    marginBottom: spacing.lg,
+  // Dev Pro Testing Card
+  devProCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    marginTop: spacing.sm + 2,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    gap: 12,
+    ...shadows.sm,
   },
-  sectionHeaderRow: {
+  devProCardActive: {
+    backgroundColor: colors.primarySoft,
+    borderColor: colors.primary,
+  },
+  devProIconWrap: {
+    width: 36,
+    height: 36,
+    borderRadius: radii.md,
+    backgroundColor: colors.surfaceAlt,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  devProIconWrapActive: {
+    backgroundColor: colors.primary,
+  },
+  devProTextWrap: {
+    flex: 1,
+  },
+  devProTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  devProTitle: {
+    ...typography.bodyBold,
+    color: colors.text.primary,
+    fontSize: 14,
+  },
+  devStatusPill: {
+    backgroundColor: colors.surfaceAlt,
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+    borderRadius: radii.full,
+  },
+  devStatusPillActive: {
+    backgroundColor: colors.primary,
+  },
+  devStatusPillText: {
+    ...typography.micro,
+    color: colors.text.secondary,
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  devStatusPillTextActive: {
+    color: colors.white,
+  },
+  devProSubtitle: {
+    ...typography.micro,
+    color: colors.text.secondary,
+    marginTop: 2,
+  },
+  // Compact 2-column Profile Grid
+  profileGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  profileChip: {
+    width: '48.5%',
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    paddingVertical: 11,
+    paddingHorizontal: 12,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    gap: 8,
+    ...shadows.sm,
+  },
+  profileChipActive: {
+    backgroundColor: colors.primarySoft,
+    borderColor: colors.primary,
+  },
+  profileChipTop: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 4,
   },
-  sectionHeading: {
+  profileChipIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: radii.sm,
+    backgroundColor: colors.surfaceAlt,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  profileChipIconActive: {
+    backgroundColor: colors.primary,
+  },
+  profileChipLabel: {
     ...typography.caption,
-    color: colors.text.secondary,
+    color: colors.text.primary,
     fontWeight: '700',
-    textTransform: 'uppercase',
-    letterSpacing: 0.8,
-    marginBottom: spacing.sm,
-    marginLeft: 4,
+    fontSize: 13.5,
   },
-  sectionHint: {
-    ...typography.caption,
-    color: colors.text.secondary,
-    marginBottom: spacing.sm + 2,
-    marginLeft: 4,
-    lineHeight: 19,
-  },
-  activeBadge: {
-    backgroundColor: colors.primarySoft,
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-    borderRadius: radii.full,
-    marginBottom: spacing.sm,
-  },
-  activeBadgeText: {
-    ...typography.micro,
+  profileChipLabelActive: {
     color: colors.primaryDark,
-    fontWeight: '700',
   },
+  profileCheckDot: {
+    width: 17,
+    height: 17,
+    borderRadius: radii.full,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  profileCheckDotActive: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary,
+  },
+  // Link rows
   cardGroup: {
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
@@ -591,12 +838,6 @@ const styles = StyleSheet.create({
   rowItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 14,
-    paddingHorizontal: spacing.md,
-  },
-  profileRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
     paddingVertical: 13,
     paddingHorizontal: spacing.md,
   },
@@ -605,44 +846,27 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.borderLight,
   },
   rowIconWrap: {
-    width: 36,
-    height: 36,
+    width: 34,
+    height: 34,
     borderRadius: radii.md,
     backgroundColor: colors.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: spacing.sm + 4,
-  },
-  profileIconWrap: {
-    width: 36,
-    height: 36,
-    borderRadius: radii.md,
-    backgroundColor: colors.surfaceAlt,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: spacing.sm + 4,
-  },
-  profileIconWrapActive: {
-    backgroundColor: colors.primary,
-  },
-  rowTextWrap: {
-    flex: 1,
-    paddingRight: spacing.sm,
+    marginRight: 12,
   },
   rowTitle: {
     ...typography.bodyBold,
     color: colors.text.primary,
     fontSize: 15,
+    flex: 1,
   },
-  rowSubtitle: {
+  rowRightValue: {
     ...typography.caption,
     color: colors.text.secondary,
-    marginTop: 2,
-    fontSize: 13,
-    lineHeight: 18,
+    marginRight: 4,
   },
   footer: {
-    paddingTop: spacing.sm,
+    paddingTop: spacing.xs,
     paddingBottom: spacing.md,
     alignItems: 'center',
   },

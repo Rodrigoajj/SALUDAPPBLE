@@ -10,8 +10,12 @@ import {
 } from '../../models/Product';
 
 const V2_BASE_URL = 'https://world.openfoodfacts.org/api/v2';
-const SEARCH_URL = 'https://world.openfoodfacts.org/cgi/search.pl';
+const SEARCHALICIOUS_URL = 'https://search.openfoodfacts.org/search';
+const CL_SEARCH_URL = 'https://cl.openfoodfacts.org/cgi/search.pl';
+const WORLD_SEARCH_URL = 'https://world.openfoodfacts.org/cgi/search.pl';
 const REQUEST_TIMEOUT_MS = 10000;
+const SEARCHALICIOUS_TIMEOUT_MS = 9000;
+const FALLBACK_SEARCH_TIMEOUT_MS = 8000;
 
 const PRODUCT_FIELDS = [
   'code',
@@ -34,6 +38,72 @@ const PRODUCT_FIELDS = [
   'quantity',
   'serving_size',
 ].join(',');
+
+// Search-a-licious uses `categories`, `allergens`, `additives`, `environmental_score_grade`
+// alongside the standard OFF field names; requesting both guarantees full metadata.
+const SEARCHALICIOUS_FIELDS = [
+  'code',
+  'product_name',
+  'product_name_es',
+  'brands',
+  'image_url',
+  'image_small_url',
+  'categories',
+  'categories_tags',
+  'nutriscore_grade',
+  'nova_group',
+  'ecoscore_grade',
+  'environmental_score_grade',
+  'quantity',
+  'serving_size',
+  'nutriments',
+  'ingredients_text_es',
+  'ingredients_text',
+  'ingredients_text_en',
+  'allergens',
+  'allergens_tags',
+  'additives',
+  'additives_tags',
+].join(',');
+
+const VALID_GRADES = new Set(['a', 'b', 'c', 'd', 'e']);
+
+function cleanGrade(grade) {
+  if (typeof grade !== 'string') return null;
+  const normalized = grade.trim().toLowerCase();
+  return VALID_GRADES.has(normalized) ? normalized : null;
+}
+
+function cleanBrands(rawBrands) {
+  const rawItems = Array.isArray(rawBrands)
+    ? rawBrands
+    : typeof rawBrands === 'string'
+      ? rawBrands.split(',')
+      : [];
+
+  const uniqueByKey = new Map();
+
+  for (const entry of rawItems) {
+    if (typeof entry !== 'string') continue;
+    const parts = entry.split(',');
+    for (const part of parts) {
+      const cleaned = part
+        .trim()
+        .replace(/^[a-z]{2}:/i, '')
+        .trim();
+      if (!cleaned) continue;
+
+      const key = cleaned.toLowerCase();
+      const existing = uniqueByKey.get(key);
+      if (!existing || (existing === existing.toLowerCase() && cleaned !== cleaned.toLowerCase())) {
+        uniqueByKey.set(key, cleaned);
+      }
+    }
+  }
+
+  const values = Array.from(uniqueByKey.values());
+  return values.length > 0 ? values.join(', ') : 'Marca desconocida';
+}
 
 const SUPPLEMENT_KEYWORDS = [
   'creatina',
@@ -118,42 +188,94 @@ class OpenFoodFactsAPI {
     }
   }
 
+  async _searchSearchalicious(cleanQuery) {
+    const response = await client.get(SEARCHALICIOUS_URL, {
+      timeout: SEARCHALICIOUS_TIMEOUT_MS,
+      params: {
+        q: cleanQuery,
+        page_size: 20,
+        langs: 'es',
+        fields: SEARCHALICIOUS_FIELDS,
+      },
+    });
+
+    const hits = response.data?.hits;
+    if (!Array.isArray(hits)) return [];
+
+    return hits
+      .map((p) => this.transformProduct(p))
+      .filter((p) => p !== null);
+  }
+
+  async _searchLegacyEndpoint(url, cleanQuery) {
+    const response = await client.get(url, {
+      timeout: FALLBACK_SEARCH_TIMEOUT_MS,
+      params: {
+        search_terms: cleanQuery,
+        search_simple: 1,
+        action: 'process',
+        json: 1,
+        page_size: 20,
+        fields: PRODUCT_FIELDS,
+      },
+    });
+
+    const products = response.data?.products;
+    if (!Array.isArray(products)) return [];
+
+    return products
+      .map((p) => this.transformProduct(p))
+      .filter((p) => p !== null);
+  }
+
   async searchProducts(query) {
     const cleanQuery = String(query || '').trim();
     if (!cleanQuery) return [];
 
-    try {
-      const response = await client.get(SEARCH_URL, {
-        params: {
-          search_terms: cleanQuery,
-          search_simple: 1,
-          action: 'process',
-          json: 1,
-          page_size: 20,
-          fields: PRODUCT_FIELDS,
-        },
-      });
+    const strategies = [
+      () => this._searchSearchalicious(cleanQuery),
+      () => this._searchLegacyEndpoint(CL_SEARCH_URL, cleanQuery),
+      () => this._searchLegacyEndpoint(WORLD_SEARCH_URL, cleanQuery),
+    ];
 
-      const products = response.data?.products;
-      if (!Array.isArray(products)) return [];
+    let anyEndpointSucceeded = false;
+    let lastNetworkError = null;
 
-      return products
-        .map((p) => this.transformProduct(p))
-        .filter((p) => p !== null);
-    } catch (error) {
-      if (error.response?.status === 404) {
-        return [];
+    for (const runSearch of strategies) {
+      try {
+        const results = await runSearch();
+        anyEndpointSucceeded = true;
+        if (results.length > 0) {
+          return results;
+        }
+      } catch (error) {
+        if (error?.response?.status === 404) {
+          anyEndpointSucceeded = true;
+          continue;
+        }
+        if (isNetworkFailure(error)) {
+          lastNetworkError = error;
+          continue;
+        }
+        // Non-network failure (e.g., 400/422): still allow fallback mirrors to answer
       }
-      if (isNetworkFailure(error)) {
-        throw toNetworkError(error, 'search');
-      }
-      return [];
     }
+
+    if (!anyEndpointSucceeded && lastNetworkError) {
+      throw toNetworkError(lastNetworkError, 'search');
+    }
+
+    return [];
   }
 
   detectCategory(product, productName) {
     const lowerName = (productName || '').toLowerCase();
-    const rawTags = Array.isArray(product.categories_tags) ? product.categories_tags : [];
+    const rawTags =
+      Array.isArray(product.categories_tags) && product.categories_tags.length > 0
+        ? product.categories_tags
+        : Array.isArray(product.categories)
+          ? product.categories
+          : [];
     const normalizedTags = rawTags.map((tag) =>
       String(tag || '')
         .toLowerCase()
@@ -245,19 +367,28 @@ class OpenFoodFactsAPI {
       product.ingredients_text_with_allergens ||
       '';
 
-    return normalizeProduct({
+    const rawAllergens =
+      Array.isArray(product.allergens_tags) && product.allergens_tags.length > 0
+        ? product.allergens_tags
+        : product.allergens;
+    const rawAdditives =
+      Array.isArray(product.additives_tags) && product.additives_tags.length > 0
+        ? product.additives_tags
+        : product.additives;
+
+    const normalized = normalizeProduct({
       id,
       barcode: id,
       name: productName,
-      brand: String(product.brands || '').trim() || 'Marca desconocida',
+      brand: cleanBrands(product.brands),
       image_url: product.image_url || product.image_small_url || null,
       category,
       quantity: product.quantity || null,
-      nutriScore: product.nutriscore_grade || null,
+      nutriScore: cleanGrade(product.nutriscore_grade),
       novaGroup: product.nova_group ?? null,
-      ecoScore: product.ecoscore_grade || null,
-      allergens: parseAllergens(product.allergens_tags),
-      additives: parseAdditives(product.additives_tags),
+      ecoScore: cleanGrade(product.ecoscore_grade) || cleanGrade(product.environmental_score_grade),
+      allergens: parseAllergens(rawAllergens),
+      additives: parseAdditives(rawAdditives),
       source: 'OpenFoodFacts',
       details: {
         servingSize: product.serving_size || null,
@@ -265,6 +396,15 @@ class OpenFoodFactsAPI {
         ingredients: parseIngredientsList(rawIngredientsText),
       },
     });
+
+    if (!normalized) return null;
+
+    normalized._searchScore =
+      typeof product._score === 'number' && Number.isFinite(product._score)
+        ? product._score
+        : 0;
+
+    return normalized;
   }
 }
 

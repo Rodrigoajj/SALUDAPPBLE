@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import {
   View,
   Text,
@@ -6,9 +6,6 @@ import {
   TextInput,
   FlatList,
   ScrollView,
-  TouchableOpacity,
-  ActivityIndicator,
-  Image,
   Keyboard,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -19,6 +16,8 @@ import { useApp } from '../context/AppContext';
 import { PROFILE_OPTIONS } from '../services/ProfileService';
 import ProductService from '../services/ProductService';
 import VerifiedService from '../services/VerifiedService';
+import ProductArtwork from '../components/ProductArtwork';
+import { useResponsive, PressableScale, SkeletonBox } from '../utils/responsive';
 
 const CATEGORY_FILTERS = [
   { key: 'all', label: 'Todos', icon: 'layers' },
@@ -35,6 +34,8 @@ const NUTRISCORE_COLORS = {
   e: { bg: '#DC2626', text: '#FFFFFF' },
 };
 
+const SKELETON_ROWS = [0, 1, 2, 3];
+
 const getCategoryMeta = (category) => {
   const cat = String(category || '').toLowerCase();
   if (cat.includes('bebida')) return { label: 'Bebida', icon: 'coffee' };
@@ -46,38 +47,18 @@ const getCategoryMeta = (category) => {
   return { label: 'Producto', icon: 'box' };
 };
 
-const ProductThumbnail = ({ uri, category, size = 56, borderRadius = radii.md }) => {
-  const [failed, setFailed] = useState(false);
-  const meta = getCategoryMeta(category);
-
-  if (uri && !failed) {
-    return (
-      <Image
-        source={{ uri }}
-        style={[
-          styles.thumbImage,
-          { width: size, height: size, borderRadius },
-        ]}
-        resizeMode="contain"
-        onError={() => setFailed(true)}
-      />
-    );
-  }
-
-  return (
-    <View
-      style={[
-        styles.thumbPlaceholder,
-        { width: size, height: size, borderRadius },
-      ]}
-    >
-      <Feather name={meta.icon} size={Math.round(size * 0.42)} color={colors.primary} />
-    </View>
-  );
-};
-
 const SearchScreen = ({ navigation }) => {
   const { userProfile, isPremium } = useApp();
+  const {
+    width,
+    isCompact,
+    isTablet,
+    contentMaxWidth,
+    horizontalPadding,
+    numColumns,
+    containerStyle,
+  } = useResponsive();
+
   const [query, setQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [loading, setLoading] = useState(false);
@@ -86,7 +67,10 @@ const SearchScreen = ({ navigation }) => {
   const [error, setError] = useState(null);
   const [isNetworkError, setIsNetworkError] = useState(false);
   const [recentSearches, setRecentSearches] = useState([]);
+
   const requestIdRef = useRef(0);
+  const debounceTimerRef = useRef(null);
+  const lastQueryKeyRef = useRef('');
 
   const loadRecentSearches = useCallback(async () => {
     try {
@@ -119,30 +103,30 @@ const SearchScreen = ({ navigation }) => {
     return filtered.length > 0 ? filtered : all;
   }, [selectedCategory]);
 
-  const activeProfileLabels = useMemo(() => {
-    if (!userProfile) return [];
-    return PROFILE_OPTIONS.filter((opt) => Boolean(userProfile[opt.key])).map(
-      (opt) => opt.label
-    );
+  const activeProfileCount = useMemo(() => {
+    if (!userProfile) return 0;
+    return PROFILE_OPTIONS.filter((opt) => Boolean(userProfile[opt.key])).length;
   }, [userProfile]);
 
-  const profilePillText = useMemo(() => {
-    if (activeProfileLabels.length === 0) {
-      return 'Configurar Perfil de Salud';
-    }
-    if (activeProfileLabels.length <= 2) {
-      return `Perfil: ${activeProfileLabels.join(' · ')}`;
-    }
-    return `Perfil: ${activeProfileLabels[0]}, ${activeProfileLabels[1]} +${activeProfileLabels.length - 2}`;
-  }, [activeProfileLabels]);
+  const profilePillText = activeProfileCount > 0 ? `Perfil · ${activeProfileCount}` : 'Perfil';
 
   const executeSearch = useCallback(
-    async (rawTerm, categoryOverride) => {
+    async (rawTerm, categoryOverride, options = {}) => {
+      const { dismissKeyboard = true, saveRecent = true } = options;
       const trimmed = (rawTerm ?? query).trim();
       const activeCategory = categoryOverride ?? selectedCategory;
       if (!trimmed) return;
 
-      Keyboard.dismiss();
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+
+      if (dismissKeyboard) {
+        Keyboard.dismiss();
+      }
+
+      lastQueryKeyRef.current = `${activeCategory}::${trimmed.toLowerCase()}`;
       const currentRequestId = ++requestIdRef.current;
       setLoading(true);
       setHasSearched(true);
@@ -150,8 +134,11 @@ const SearchScreen = ({ navigation }) => {
       setIsNetworkError(false);
 
       try {
-        await ProductService.addRecentSearch(trimmed);
-        loadRecentSearches();
+        if (saveRecent) {
+          ProductService.addRecentSearch(trimmed)
+            .then(() => loadRecentSearches())
+            .catch(() => {});
+        }
 
         const isBarcode = /^\d{6,14}$/.test(trimmed);
         if (isBarcode) {
@@ -161,7 +148,7 @@ const SearchScreen = ({ navigation }) => {
             setResults([product]);
           } else {
             setResults([]);
-            setError(`No encontramos un producto con el código ${trimmed}.`);
+            setError(`Sin resultados para el código ${trimmed}.`);
           }
         } else {
           const products = await ProductService.searchByName(trimmed, activeCategory);
@@ -170,7 +157,7 @@ const SearchScreen = ({ navigation }) => {
             setResults(products);
           } else {
             setResults([]);
-            setError(`No encontramos resultados para "${trimmed}".`);
+            setError(`Sin resultados para "${trimmed}".`);
           }
         }
       } catch (err) {
@@ -180,8 +167,8 @@ const SearchScreen = ({ navigation }) => {
         setResults([]);
         setError(
           networkFail
-            ? 'Sin conexión o respuesta lenta de las fuentes públicas. Revisa tu internet e intenta nuevamente.'
-            : 'No pudimos completar la búsqueda en este momento.'
+            ? 'Sin conexión. Revisa tu internet e intenta de nuevo.'
+            : 'No se pudo completar la búsqueda.'
         );
       } finally {
         if (currentRequestId === requestIdRef.current) {
@@ -192,22 +179,74 @@ const SearchScreen = ({ navigation }) => {
     [query, selectedCategory, userProfile, loadRecentSearches]
   );
 
-  const handleClearSearch = () => {
+  // 2030 Instant Search: 420ms debounced live search for >= 2 chars (non-barcode)
+  useEffect(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+
+    const trimmed = query.trim();
+    if (!trimmed) return undefined;
+
+    const isPureDigits = /^\d+$/.test(trimmed);
+    if (trimmed.length < 2 || isPureDigits) {
+      return undefined;
+    }
+
+    const nextKey = `${selectedCategory}::${trimmed.toLowerCase()}`;
+    if (lastQueryKeyRef.current === nextKey) {
+      return undefined;
+    }
+
+    debounceTimerRef.current = setTimeout(() => {
+      executeSearch(trimmed, selectedCategory, {
+        dismissKeyboard: false,
+        saveRecent: false,
+      });
+    }, 420);
+
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [query, selectedCategory, executeSearch]);
+
+  const handleClearSearch = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
     requestIdRef.current += 1;
+    lastQueryKeyRef.current = '';
     setQuery('');
     setResults([]);
     setError(null);
     setIsNetworkError(false);
     setHasSearched(false);
     setLoading(false);
-  };
+  }, []);
 
-  const handleCategoryPress = (catKey) => {
-    setSelectedCategory(catKey);
-    if (hasSearched && query.trim()) {
-      executeSearch(query, catKey);
-    }
-  };
+  const handleCategoryPress = useCallback(
+    (catKey) => {
+      if (catKey === selectedCategory) return;
+      setSelectedCategory(catKey);
+      const trimmed = query.trim();
+      if (trimmed) {
+        if (debounceTimerRef.current) {
+          clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        executeSearch(trimmed, catKey, {
+          dismissKeyboard: false,
+          saveRecent: false,
+        });
+      }
+    },
+    [selectedCategory, query, executeSearch]
+  );
 
   const handleClearRecents = async () => {
     try {
@@ -219,6 +258,11 @@ const SearchScreen = ({ navigation }) => {
   };
 
   const openProduct = (item, passInitial = false) => {
+    const trimmed = query.trim();
+    if (trimmed.length >= 2) {
+      ProductService.addRecentSearch(trimmed).catch(() => {});
+    }
+
     const barcode = item.barcode || item.id;
     const isVerifiedItem =
       passInitial ||
@@ -231,21 +275,27 @@ const SearchScreen = ({ navigation }) => {
     });
   };
 
+  const effectiveWidth = Math.min(width, contentMaxWidth);
+  const gridCardMaxWidth =
+    numColumns > 1
+      ? Math.floor((effectiveWidth - horizontalPadding * 2 - 12 * (numColumns - 1)) / numColumns)
+      : undefined;
+
   const renderVerifiedCard = ({ item }) => (
-    <TouchableOpacity
-      style={styles.verifiedCard}
+    <PressableScale
+      style={[styles.verifiedCard, isCompact && styles.verifiedCardCompact]}
       onPress={() => openProduct(item, true)}
-      activeOpacity={0.82}
+      scaleTo={0.97}
     >
       <View style={styles.verifiedCardTop}>
-        <View style={styles.verifiedImageBox}>
-          <ProductThumbnail
-            uri={item.image_url}
-            category={item.category}
-            size={64}
-            borderRadius={radii.md}
-          />
-        </View>
+        <ProductArtwork
+          product={item}
+          uri={item?.image_url}
+          category={item?.category}
+          name={item?.name}
+          size={64}
+          borderRadius={radii.md}
+        />
         <View style={styles.verifiedBadgesColumn}>
           <View style={styles.verifiedPill}>
             <Feather name="shield" size={11} color={colors.primaryDark} />
@@ -253,7 +303,7 @@ const SearchScreen = ({ navigation }) => {
           </View>
           {item.score != null && (
             <View style={styles.scoreMiniBadge}>
-              <Feather name="star" size={11} color={colors.premium.accent} />
+              <Feather name="star" size={10} color={colors.premium.accent} />
               <Text style={styles.scoreMiniText}>{item.score}/5</Text>
             </View>
           )}
@@ -278,7 +328,7 @@ const SearchScreen = ({ navigation }) => {
           ))}
         </View>
       )}
-    </TouchableOpacity>
+    </PressableScale>
   );
 
   const renderResultItem = ({ item }) => {
@@ -290,14 +340,19 @@ const SearchScreen = ({ navigation }) => {
       String(item.id || '').startsWith('verified_');
 
     return (
-      <TouchableOpacity
-        style={styles.resultCard}
+      <PressableScale
+        style={[
+          styles.resultCard,
+          numColumns > 1 && { flex: 1, maxWidth: gridCardMaxWidth },
+        ]}
         onPress={() => openProduct(item, isVerified || /^\d{6,14}$/.test(query.trim()))}
-        activeOpacity={0.8}
+        scaleTo={0.98}
       >
-        <ProductThumbnail
-          uri={item.image_url}
-          category={item.category}
+        <ProductArtwork
+          product={item}
+          uri={item?.image_url}
+          category={item?.category}
+          name={item?.name}
           size={58}
           borderRadius={radii.md}
         />
@@ -320,14 +375,14 @@ const SearchScreen = ({ navigation }) => {
             {gradeStyle && (
               <View style={[styles.nutriPill, { backgroundColor: gradeStyle.bg }]}>
                 <Text style={[styles.nutriPillText, { color: gradeStyle.text }]}>
-                  Nutri-Score {grade.toUpperCase()}
+                  Nutri {grade.toUpperCase()}
                 </Text>
               </View>
             )}
 
             {isVerified && (
               <View style={styles.verifiedInlineBadge}>
-                <Feather name="shield" size={11} color={colors.primaryDark} />
+                <Feather name="shield" size={10} color={colors.primaryDark} />
                 <Text style={styles.verifiedInlineText}>Verified</Text>
               </View>
             )}
@@ -335,79 +390,116 @@ const SearchScreen = ({ navigation }) => {
         </View>
 
         <Feather name="chevron-right" size={18} color={colors.text.light} />
-      </TouchableOpacity>
+      </PressableScale>
     );
   };
 
-  const renderIdleDiscovery = () => (
+  const renderSkeletonLoading = () => (
     <ScrollView
-      contentContainerStyle={styles.discoveryContent}
+      contentContainerStyle={[
+        styles.skeletonList,
+        containerStyle,
+        { paddingHorizontal: horizontalPadding },
+      ]}
       showsVerticalScrollIndicator={false}
       keyboardShouldPersistTaps="handled"
     >
-      {/* Hero quick-action card */}
-      <TouchableOpacity
-        style={styles.heroCard}
-        onPress={() => navigation.navigate('Escanear')}
-        activeOpacity={0.88}
-      >
-        <View style={styles.heroCardText}>
-          <View style={styles.heroBadgeRow}>
-            <Feather name="camera" size={13} color={colors.premium.textLight} />
-            <Text style={styles.heroBadgeLabel}>ESCÁNER INSTANTÁNEO</Text>
+      <View style={numColumns > 1 ? styles.skeletonGrid : styles.skeletonColumn}>
+        {SKELETON_ROWS.map((idx) => (
+          <View
+            key={idx}
+            style={[
+              styles.skeletonCard,
+              numColumns > 1 && { width: gridCardMaxWidth },
+            ]}
+          >
+            <SkeletonBox width={58} height={58} borderRadius={radii.md} />
+            <View style={styles.skeletonBody}>
+              <SkeletonBox width="78%" height={15} borderRadius={6} />
+              <SkeletonBox width="48%" height={12} borderRadius={6} style={styles.skeletonLineGap} />
+              <View style={styles.skeletonPillsRow}>
+                <SkeletonBox width={64} height={18} borderRadius={radii.full} />
+                <SkeletonBox width={50} height={18} borderRadius={radii.full} />
+              </View>
+            </View>
           </View>
-          <Text style={styles.heroCardTitle}>Escanear Código de Barras</Text>
-          <Text style={styles.heroCardSubtitle}>
-            Apunta la cámara al envase para ver ingredientes, sellos MINSAL y alertas de tu perfil.
-          </Text>
+        ))}
+      </View>
+    </ScrollView>
+  );
+
+  const renderIdleDiscovery = () => (
+    <ScrollView
+      contentContainerStyle={[
+        styles.discoveryContent,
+        containerStyle,
+      ]}
+      showsVerticalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+    >
+      {/* Compact single-row Scan CTA bar */}
+      <PressableScale
+        style={[styles.scanCtaBar, { marginHorizontal: horizontalPadding }]}
+        onPress={() => navigation.navigate('Escanear')}
+        scaleTo={0.98}
+        accessibilityRole="button"
+        accessibilityLabel="Escanear código de barras"
+      >
+        <View style={styles.scanCtaLeft}>
+          <View style={styles.scanCtaIconWrap}>
+            <Feather name="camera" size={18} color={colors.premium.dark} />
+          </View>
+          <Text style={styles.scanCtaTitle}>Escanear código</Text>
         </View>
-        <View style={styles.heroCtaCircle}>
-          <Feather name="arrow-right" size={22} color={colors.premium.dark} />
+        <View style={styles.scanCtaChevron}>
+          <Feather name="chevron-right" size={18} color={colors.premium.textLight} />
         </View>
-      </TouchableOpacity>
+      </PressableScale>
 
       {/* Recent searches */}
       {recentSearches.length > 0 && (
         <View style={styles.sectionBlock}>
-          <View style={styles.sectionHeaderRow}>
-            <Text style={styles.sectionTitle}>Búsquedas recientes</Text>
-            <TouchableOpacity onPress={handleClearRecents} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+          <View style={[styles.sectionHeaderRow, { paddingHorizontal: horizontalPadding }]}>
+            <Text style={styles.sectionTitle}>Recientes</Text>
+            <PressableScale
+              onPress={handleClearRecents}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              scaleTo={0.94}
+            >
               <Text style={styles.clearLink}>Limpiar</Text>
-            </TouchableOpacity>
+            </PressableScale>
           </View>
-          <View style={styles.recentsWrap}>
+          <View style={[styles.recentsWrap, { paddingHorizontal: horizontalPadding }]}>
             {recentSearches.slice(0, 8).map((term) => (
-              <TouchableOpacity
+              <PressableScale
                 key={term}
                 style={styles.recentChip}
                 onPress={() => {
                   setQuery(term);
-                  executeSearch(term, selectedCategory);
+                  executeSearch(term, selectedCategory, {
+                    dismissKeyboard: true,
+                    saveRecent: true,
+                  });
                 }}
-                activeOpacity={0.75}
+                scaleTo={0.95}
               >
-                <Feather name="clock" size={13} color={colors.text.light} />
+                <Feather name="clock" size={12} color={colors.text.light} />
                 <Text style={styles.recentChipText} numberOfLines={1}>
                   {term}
                 </Text>
-              </TouchableOpacity>
+              </PressableScale>
             ))}
           </View>
         </View>
       )}
 
-      {/* SaludAppble Verified carousel */}
+      {/* Verified Carousel */}
       <View style={styles.sectionBlock}>
-        <View style={styles.verifiedSectionHeader}>
-          <View style={styles.verifiedTitleRow}>
-            <View style={styles.verifiedHeaderIcon}>
-              <Feather name="shield" size={15} color={colors.primary} />
-            </View>
-            <Text style={styles.sectionTitle}>Recomendados SaludAppble Verified</Text>
+        <View style={[styles.verifiedTitleRow, { paddingHorizontal: horizontalPadding }]}>
+          <View style={styles.verifiedHeaderIcon}>
+            <Feather name="shield" size={14} color={colors.primary} />
           </View>
-          <Text style={styles.sectionSubtitle}>
-            Selección destacada por transparencia en ingredientes y formulación limpia.
-          </Text>
+          <Text style={styles.sectionTitle}>Verificados</Text>
         </View>
 
         <FlatList
@@ -416,7 +508,10 @@ const SearchScreen = ({ navigation }) => {
           renderItem={renderVerifiedCard}
           keyExtractor={(item) => item.id || item.barcode}
           showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.carouselList}
+          contentContainerStyle={[
+            styles.carouselList,
+            { paddingHorizontal: horizontalPadding },
+          ]}
         />
       </View>
     </ScrollView>
@@ -424,158 +519,189 @@ const SearchScreen = ({ navigation }) => {
 
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
-      {/* Brand Header */}
-      <View style={styles.header}>
-        <View style={styles.headerTopRow}>
-          <View style={styles.brandBlock}>
+      {/* Clean Single-Row Brand Header + Search + Category Pills */}
+      <View style={styles.headerOuter}>
+        <View
+          style={[
+            styles.headerInner,
+            containerStyle,
+            { paddingHorizontal: horizontalPadding },
+          ]}
+        >
+          <View style={styles.headerTopRow}>
             <View style={styles.brandRow}>
               <View style={styles.brandLogoBadge}>
-                <Feather name="shield" size={17} color={colors.white} />
+                <Feather name="shield" size={16} color={colors.white} />
               </View>
-              <Text style={styles.brandTitle}>SaludAppble</Text>
+              <Text
+                style={[styles.brandTitle, isCompact && styles.brandTitleCompact]}
+                numberOfLines={1}
+              >
+                SaludAppble
+              </Text>
               {isPremium && (
                 <View style={styles.proTag}>
                   <Text style={styles.proTagText}>PRO</Text>
                 </View>
               )}
             </View>
-            <Text style={styles.brandSubtitle}>
-              Escanea y entiende lo que consumes
-            </Text>
-          </View>
 
-          <TouchableOpacity
-            style={styles.settingsButton}
-            onPress={() => navigation.navigate('Settings')}
-            activeOpacity={0.75}
-            accessibilityLabel="Abrir Ajustes"
-          >
-            <Feather name="settings" size={20} color={colors.text.primary} />
-          </TouchableOpacity>
-        </View>
-
-        {/* Active Health Profile Pill */}
-        <TouchableOpacity
-          style={[
-            styles.profilePill,
-            activeProfileLabels.length > 0 && styles.profilePillActive,
-          ]}
-          onPress={() => navigation.navigate('Settings')}
-          activeOpacity={0.8}
-        >
-          <Feather
-            name="sliders"
-            size={14}
-            color={activeProfileLabels.length > 0 ? colors.primaryDark : colors.text.secondary}
-          />
-          <Text
-            style={[
-              styles.profilePillText,
-              activeProfileLabels.length > 0 && styles.profilePillTextActive,
-            ]}
-            numberOfLines={1}
-          >
-            {profilePillText}
-          </Text>
-          <Feather
-            name="chevron-right"
-            size={14}
-            color={activeProfileLabels.length > 0 ? colors.primaryDark : colors.text.light}
-          />
-        </TouchableOpacity>
-
-        {/* Search Input Bar */}
-        <View style={styles.searchBarRow}>
-          <View style={styles.searchInputContainer}>
-            <Feather name="search" size={18} color={colors.text.light} style={styles.searchIcon} />
-            <TextInput
-              style={styles.input}
-              placeholder="Buscar por nombre, marca o código de barras..."
-              placeholderTextColor={colors.text.light}
-              value={query}
-              onChangeText={(text) => {
-                setQuery(text);
-                if (!text.trim() && hasSearched) {
-                  handleClearSearch();
-                }
-              }}
-              onSubmitEditing={() => executeSearch(query, selectedCategory)}
-              returnKeyType="search"
-              autoCorrect={false}
-            />
-            {query.length > 0 && (
-              <TouchableOpacity
-                onPress={handleClearSearch}
-                style={styles.clearBtn}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              >
-                <Feather name="x" size={16} color={colors.text.secondary} />
-              </TouchableOpacity>
-            )}
-          </View>
-
-          <TouchableOpacity
-            style={[
-              styles.searchTriggerBtn,
-              !query.trim() && styles.searchTriggerBtnMuted,
-            ]}
-            onPress={() => executeSearch(query, selectedCategory)}
-            disabled={!query.trim() || loading}
-            activeOpacity={0.85}
-            accessibilityLabel="Buscar"
-          >
-            <Feather name="arrow-right" size={19} color={colors.white} />
-          </TouchableOpacity>
-        </View>
-
-        {/* Category Filter Chips */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.chipsRow}
-        >
-          {CATEGORY_FILTERS.map((cat) => {
-            const isSelected = selectedCategory === cat.key;
-            return (
-              <TouchableOpacity
-                key={cat.key}
-                style={[styles.filterChip, isSelected && styles.filterChipActive]}
-                onPress={() => handleCategoryPress(cat.key)}
-                activeOpacity={0.78}
+            <View style={styles.headerActions}>
+              <PressableScale
+                style={[
+                  styles.profilePill,
+                  isCompact && styles.profilePillCompact,
+                  activeProfileCount > 0 && styles.profilePillActive,
+                ]}
+                onPress={() => navigation.navigate('Settings')}
+                scaleTo={0.95}
+                accessibilityRole="button"
+                accessibilityLabel="Perfil de Salud"
               >
                 <Feather
-                  name={cat.icon}
+                  name="sliders"
                   size={13}
-                  color={isSelected ? colors.white : colors.text.secondary}
+                  color={activeProfileCount > 0 ? colors.primaryDark : colors.text.secondary}
                 />
                 <Text
                   style={[
-                    styles.filterChipText,
-                    isSelected && styles.filterChipTextActive,
+                    styles.profilePillText,
+                    isCompact && styles.profilePillTextCompact,
+                    activeProfileCount > 0 && styles.profilePillTextActive,
                   ]}
+                  numberOfLines={1}
                 >
-                  {cat.label}
+                  {profilePillText}
                 </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </ScrollView>
+              </PressableScale>
+
+              <PressableScale
+                style={styles.settingsButton}
+                onPress={() => navigation.navigate('Settings')}
+                scaleTo={0.93}
+                accessibilityRole="button"
+                accessibilityLabel="Abrir Ajustes"
+              >
+                <Feather name="settings" size={18} color={colors.text.primary} />
+              </PressableScale>
+            </View>
+          </View>
+
+          {/* Search Input Bar */}
+          <View style={styles.searchBarRow}>
+            <View style={styles.searchInputContainer}>
+              <Feather
+                name="search"
+                size={17}
+                color={colors.text.light}
+                style={styles.searchIcon}
+              />
+              <TextInput
+                style={styles.input}
+                placeholder="Producto, marca o código..."
+                placeholderTextColor={colors.text.light}
+                value={query}
+                onChangeText={(text) => {
+                  setQuery(text);
+                  if (!text.trim()) {
+                    handleClearSearch();
+                  }
+                }}
+                onSubmitEditing={() =>
+                  executeSearch(query, selectedCategory, {
+                    dismissKeyboard: true,
+                    saveRecent: true,
+                  })
+                }
+                returnKeyType="search"
+                autoCorrect={false}
+              />
+              {query.length > 0 && (
+                <PressableScale
+                  onPress={handleClearSearch}
+                  style={styles.clearBtn}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  scaleTo={0.9}
+                  accessibilityLabel="Limpiar búsqueda"
+                >
+                  <Feather name="x" size={14} color={colors.text.secondary} />
+                </PressableScale>
+              )}
+            </View>
+
+            <PressableScale
+              style={[
+                styles.searchTriggerBtn,
+                !query.trim() && styles.searchTriggerBtnMuted,
+              ]}
+              onPress={() =>
+                executeSearch(query, selectedCategory, {
+                  dismissKeyboard: true,
+                  saveRecent: true,
+                })
+              }
+              disabled={!query.trim() || loading}
+              scaleTo={0.94}
+              accessibilityRole="button"
+              accessibilityLabel="Buscar"
+            >
+              <Feather name="arrow-right" size={18} color={colors.white} />
+            </PressableScale>
+          </View>
+
+          {/* Category Filter Chips */}
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.chipsRow}
+          >
+            {CATEGORY_FILTERS.map((cat) => {
+              const isSelected = selectedCategory === cat.key;
+              return (
+                <PressableScale
+                  key={cat.key}
+                  style={[styles.filterChip, isSelected && styles.filterChipActive]}
+                  onPress={() => handleCategoryPress(cat.key)}
+                  scaleTo={0.95}
+                >
+                  <Feather
+                    name={cat.icon}
+                    size={13}
+                    color={isSelected ? colors.white : colors.text.secondary}
+                  />
+                  <Text
+                    style={[
+                      styles.filterChipText,
+                      isSelected && styles.filterChipTextActive,
+                    ]}
+                  >
+                    {cat.label}
+                  </Text>
+                </PressableScale>
+              );
+            })}
+          </ScrollView>
+        </View>
       </View>
 
       {/* Main Content */}
       {loading ? (
-        <View style={styles.stateContainer}>
-          <ActivityIndicator size="large" color={colors.primary} />
-          <Text style={styles.loadingText}>Buscando en bases públicas...</Text>
-        </View>
+        renderSkeletonLoading()
       ) : !hasSearched ? (
         renderIdleDiscovery()
       ) : results.length > 0 ? (
         <FlatList
+          key={`results-grid-${numColumns}`}
           data={results}
+          numColumns={numColumns}
+          columnWrapperStyle={numColumns > 1 ? styles.gridRow : undefined}
           renderItem={renderResultItem}
           keyExtractor={(item, index) => `${item.id || item.barcode || 'item'}-${index}`}
-          contentContainerStyle={styles.resultsList}
+          contentContainerStyle={[
+            styles.resultsList,
+            containerStyle,
+            { paddingHorizontal: horizontalPadding },
+          ]}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
           ListHeaderComponent={
@@ -583,49 +709,48 @@ const SearchScreen = ({ navigation }) => {
               <Text style={styles.resultsCount}>
                 {results.length} resultado{results.length === 1 ? '' : 's'}
               </Text>
-              <TouchableOpacity onPress={handleClearSearch}>
-                <Text style={styles.clearLink}>Volver al inicio</Text>
-              </TouchableOpacity>
+              <PressableScale onPress={handleClearSearch} scaleTo={0.95}>
+                <Text style={styles.clearLink}>Limpiar</Text>
+              </PressableScale>
             </View>
           }
         />
       ) : (
-        <View style={styles.stateContainer}>
+        <View style={[styles.stateContainer, containerStyle, isTablet && styles.stateContainerWide]}>
           <View style={styles.stateIconCircle}>
             <Feather
               name={isNetworkError ? 'wifi-off' : 'search'}
-              size={28}
+              size={26}
               color={isNetworkError ? colors.status.warning : colors.primary}
             />
           </View>
-          <Text style={styles.stateTitle}>
-            {isNetworkError ? 'Problema de conexión' : 'Sin coincidencias'}
-          </Text>
-          <Text style={styles.stateMessage}>
-            {error || 'No encontramos productos para esa búsqueda.'}
-          </Text>
-          <Text style={styles.stateHint}>
-            Consejo: escanear el código de barras suele entregar resultados más exactos.
+          <Text style={styles.stateMessage} numberOfLines={2}>
+            {error || 'Sin coincidencias para esta búsqueda.'}
           </Text>
 
           <View style={styles.stateActions}>
-            <TouchableOpacity
+            <PressableScale
               style={styles.retryButton}
-              onPress={() => executeSearch(query, selectedCategory)}
-              activeOpacity={0.85}
+              onPress={() =>
+                executeSearch(query, selectedCategory, {
+                  dismissKeyboard: true,
+                  saveRecent: false,
+                })
+              }
+              scaleTo={0.96}
             >
-              <Feather name="refresh-cw" size={16} color={colors.white} />
+              <Feather name="refresh-cw" size={15} color={colors.white} />
               <Text style={styles.retryButtonText}>Reintentar</Text>
-            </TouchableOpacity>
+            </PressableScale>
 
-            <TouchableOpacity
+            <PressableScale
               style={styles.scanHintButton}
               onPress={() => navigation.navigate('Escanear')}
-              activeOpacity={0.8}
+              scaleTo={0.96}
             >
-              <Feather name="camera" size={16} color={colors.primaryDark} />
-              <Text style={styles.scanHintButtonText}>Escanear código</Text>
-            </TouchableOpacity>
+              <Feather name="camera" size={15} color={colors.primaryDark} />
+              <Text style={styles.scanHintButtonText}>Escanear</Text>
+            </PressableScale>
           </View>
         </View>
       )}
@@ -638,31 +763,31 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.background,
   },
-  header: {
+  headerOuter: {
     backgroundColor: colors.surface,
-    paddingHorizontal: spacing.md,
-    paddingTop: spacing.sm,
-    paddingBottom: spacing.sm + 4,
     borderBottomWidth: 1,
     borderBottomColor: colors.borderLight,
+  },
+  headerInner: {
+    paddingTop: spacing.sm + 2,
+    paddingBottom: spacing.sm + 4,
   },
   headerTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: spacing.sm,
-  },
-  brandBlock: {
-    flex: 1,
+    gap: 8,
+    marginBottom: spacing.sm + 4,
   },
   brandRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+    flexShrink: 1,
   },
   brandLogoBadge: {
-    width: 30,
-    height: 30,
+    width: 28,
+    height: 28,
     borderRadius: radii.sm,
     backgroundColor: colors.primary,
     alignItems: 'center',
@@ -672,11 +797,15 @@ const styles = StyleSheet.create({
     ...typography.h2,
     color: colors.text.primary,
     fontWeight: '800',
-    letterSpacing: -0.3,
+    fontSize: 21,
+    letterSpacing: -0.4,
+  },
+  brandTitleCompact: {
+    fontSize: 18,
   },
   proTag: {
     backgroundColor: colors.premium.accentSoft,
-    paddingHorizontal: 7,
+    paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: radii.full,
   },
@@ -684,32 +813,26 @@ const styles = StyleSheet.create({
     ...typography.micro,
     color: '#92400E',
     fontWeight: '800',
-    fontSize: 10,
+    fontSize: 9,
+    letterSpacing: 0.4,
   },
-  brandSubtitle: {
-    ...typography.caption,
-    color: colors.text.secondary,
-    marginTop: 2,
-  },
-  settingsButton: {
-    width: 40,
-    height: 40,
-    borderRadius: radii.md,
-    backgroundColor: colors.surfaceAlt,
+  headerActions: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 8,
   },
   profilePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'flex-start',
     backgroundColor: colors.surfaceAlt,
     borderRadius: radii.full,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    gap: 6,
-    marginBottom: spacing.sm + 2,
-    maxWidth: '100%',
+    paddingHorizontal: 11,
+    height: 36,
+    gap: 5,
+  },
+  profilePillCompact: {
+    paddingHorizontal: 9,
+    height: 34,
   },
   profilePillActive: {
     backgroundColor: colors.primarySoft,
@@ -717,12 +840,22 @@ const styles = StyleSheet.create({
   profilePillText: {
     ...typography.caption,
     color: colors.text.secondary,
-    fontWeight: '600',
+    fontWeight: '700',
     fontSize: 12,
-    flexShrink: 1,
+  },
+  profilePillTextCompact: {
+    fontSize: 11,
   },
   profilePillTextActive: {
     color: colors.primaryDark,
+  },
+  settingsButton: {
+    width: 36,
+    height: 36,
+    borderRadius: radii.full,
+    backgroundColor: colors.surfaceAlt,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   searchBarRow: {
     flexDirection: 'row',
@@ -736,8 +869,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.background,
     borderRadius: radii.md,
-    paddingHorizontal: spacing.sm + 4,
-    height: 48,
+    paddingHorizontal: 12,
+    height: 46,
     borderWidth: 1,
     borderColor: colors.border,
   },
@@ -750,16 +883,16 @@ const styles = StyleSheet.create({
     color: colors.text.primary,
   },
   clearBtn: {
-    width: 26,
-    height: 26,
+    width: 24,
+    height: 24,
     borderRadius: radii.full,
     backgroundColor: colors.surfaceAlt,
     alignItems: 'center',
     justifyContent: 'center',
   },
   searchTriggerBtn: {
-    width: 48,
-    height: 48,
+    width: 46,
+    height: 46,
     borderRadius: radii.md,
     backgroundColor: colors.primary,
     alignItems: 'center',
@@ -801,49 +934,41 @@ const styles = StyleSheet.create({
     paddingTop: spacing.md,
     paddingBottom: spacing.xl,
   },
-  heroCard: {
-    marginHorizontal: spacing.md,
+  scanCtaBar: {
     backgroundColor: colors.premium.dark,
-    borderRadius: radii.xl,
-    padding: spacing.lg - 4,
+    borderRadius: radii.lg,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     marginBottom: spacing.lg,
-    gap: 12,
-    ...shadows.md,
+    ...shadows.sm,
   },
-  heroCardText: {
-    flex: 1,
-  },
-  heroBadgeRow: {
+  scanCtaLeft: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    marginBottom: 6,
+    gap: 12,
   },
-  heroBadgeLabel: {
-    ...typography.micro,
-    color: colors.premium.textLight,
-    fontWeight: '700',
-    letterSpacing: 0.9,
-  },
-  heroCardTitle: {
-    ...typography.h3,
-    color: colors.white,
-    fontWeight: '800',
-    marginBottom: 4,
-  },
-  heroCardSubtitle: {
-    ...typography.caption,
-    color: colors.premium.textLight,
-    lineHeight: 19,
-  },
-  heroCtaCircle: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+  scanCtaIconWrap: {
+    width: 36,
+    height: 36,
+    borderRadius: radii.md,
     backgroundColor: colors.primarySoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  scanCtaTitle: {
+    ...typography.bodyBold,
+    color: colors.white,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  scanCtaChevron: {
+    width: 28,
+    height: 28,
+    borderRadius: radii.full,
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -854,18 +979,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: spacing.md,
-    marginBottom: spacing.sm,
-  },
-  verifiedSectionHeader: {
-    paddingHorizontal: spacing.md,
-    marginBottom: spacing.sm + 4,
+    marginBottom: spacing.sm + 2,
   },
   verifiedTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    marginBottom: 3,
+    marginBottom: spacing.sm + 4,
   },
   verifiedHeaderIcon: {
     width: 26,
@@ -878,11 +998,8 @@ const styles = StyleSheet.create({
   sectionTitle: {
     ...typography.h3,
     color: colors.text.primary,
-    fontSize: 17,
-  },
-  sectionSubtitle: {
-    ...typography.caption,
-    color: colors.text.secondary,
+    fontSize: 16,
+    fontWeight: '700',
   },
   clearLink: {
     ...typography.caption,
@@ -892,7 +1009,6 @@ const styles = StyleSheet.create({
   recentsWrap: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    paddingHorizontal: spacing.md,
     gap: 8,
   },
   recentChip: {
@@ -905,7 +1021,7 @@ const styles = StyleSheet.create({
     borderRadius: radii.full,
     paddingHorizontal: 12,
     paddingVertical: 7,
-    maxWidth: 190,
+    maxWidth: 184,
   },
   recentChipText: {
     ...typography.caption,
@@ -913,17 +1029,19 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   carouselList: {
-    paddingHorizontal: spacing.md,
     gap: 12,
   },
   verifiedCard: {
-    width: 204,
+    width: 196,
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
-    padding: spacing.md,
+    padding: spacing.md - 2,
     borderWidth: 1,
     borderColor: colors.border,
     ...shadows.sm,
+  },
+  verifiedCardCompact: {
+    width: 178,
   },
   verifiedCardTop: {
     flexDirection: 'row',
@@ -931,20 +1049,16 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     marginBottom: spacing.sm + 2,
   },
-  verifiedImageBox: {
-    borderRadius: radii.md,
-    overflow: 'hidden',
-  },
   verifiedBadgesColumn: {
     alignItems: 'flex-end',
-    gap: 6,
+    gap: 5,
   },
   verifiedPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
     backgroundColor: colors.primarySoft,
-    paddingHorizontal: 8,
+    paddingHorizontal: 7,
     paddingVertical: 3,
     borderRadius: radii.full,
   },
@@ -974,7 +1088,7 @@ const styles = StyleSheet.create({
     color: colors.text.light,
     fontWeight: '700',
     textTransform: 'uppercase',
-    letterSpacing: 0.5,
+    letterSpacing: 0.4,
     marginBottom: 2,
   },
   verifiedName: {
@@ -992,7 +1106,7 @@ const styles = StyleSheet.create({
   },
   tagChip: {
     backgroundColor: colors.surfaceAlt,
-    paddingHorizontal: 8,
+    paddingHorizontal: 7,
     paddingVertical: 3,
     borderRadius: radii.sm,
   },
@@ -1002,17 +1116,47 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '600',
   },
-  thumbImage: {
-    backgroundColor: colors.surfaceAlt,
-  },
-  thumbPlaceholder: {
-    backgroundColor: colors.primarySoft,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  resultsList: {
-    padding: spacing.md,
+  // Skeleton loading state
+  skeletonList: {
+    paddingTop: spacing.md,
     paddingBottom: spacing.xl,
+  },
+  skeletonColumn: {
+    gap: 10,
+  },
+  skeletonGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+  },
+  skeletonCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: colors.borderLight,
+    gap: 12,
+  },
+  skeletonBody: {
+    flex: 1,
+  },
+  skeletonLineGap: {
+    marginTop: 7,
+  },
+  skeletonPillsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 9,
+  },
+  // Results list
+  resultsList: {
+    paddingTop: spacing.md,
+    paddingBottom: spacing.xl,
+  },
+  gridRow: {
+    gap: 12,
   },
   resultsHeaderRow: {
     flexDirection: 'row',
@@ -1030,15 +1174,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
-    padding: spacing.sm + 4,
-    marginBottom: spacing.sm + 2,
+    padding: 12,
+    marginBottom: 10,
     borderWidth: 1,
     borderColor: colors.border,
     ...shadows.sm,
   },
   resultContent: {
     flex: 1,
-    marginHorizontal: spacing.sm + 4,
+    marginHorizontal: 12,
   },
   resultName: {
     ...typography.bodyBold,
@@ -1098,21 +1242,20 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     fontSize: 10,
   },
+  // Empty / Error State
   stateContainer: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: spacing.xl,
   },
-  loadingText: {
-    ...typography.body,
-    color: colors.text.secondary,
-    marginTop: spacing.md,
+  stateContainerWide: {
+    paddingHorizontal: spacing.xl * 2,
   },
   stateIconCircle: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
+    width: 60,
+    height: 60,
+    borderRadius: 30,
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.border,
@@ -1121,22 +1264,9 @@ const styles = StyleSheet.create({
     marginBottom: spacing.md,
     ...shadows.sm,
   },
-  stateTitle: {
-    ...typography.h3,
-    color: colors.text.primary,
-    marginBottom: 6,
-    textAlign: 'center',
-  },
   stateMessage: {
-    ...typography.body,
-    color: colors.text.secondary,
-    textAlign: 'center',
-    lineHeight: 22,
-    marginBottom: spacing.xs + 2,
-  },
-  stateHint: {
-    ...typography.caption,
-    color: colors.text.light,
+    ...typography.bodyBold,
+    color: colors.text.primary,
     textAlign: 'center',
     marginBottom: spacing.lg,
   },
@@ -1150,7 +1280,7 @@ const styles = StyleSheet.create({
     gap: 7,
     backgroundColor: colors.primary,
     paddingHorizontal: 18,
-    paddingVertical: 12,
+    paddingVertical: 11,
     borderRadius: radii.md,
     ...shadows.sm,
   },
@@ -1165,7 +1295,7 @@ const styles = StyleSheet.create({
     gap: 7,
     backgroundColor: colors.primarySoft,
     paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingVertical: 11,
     borderRadius: radii.md,
   },
   scanHintButtonText: {

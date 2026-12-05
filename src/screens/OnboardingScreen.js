@@ -4,7 +4,6 @@ import {
   Text,
   StyleSheet,
   ScrollView,
-  TouchableOpacity,
   ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -12,49 +11,53 @@ import { Feather } from '@expo/vector-icons';
 import { colors, spacing, radii, shadows, typography } from '../styles/theme';
 import { useApp } from '../context/AppContext';
 import { DEFAULT_PROFILE, PROFILE_OPTIONS } from '../services/ProfileService';
+import { useResponsive, PressableScale } from '../utils/responsive';
+
+const SHORT_PROFILE_LABELS = {
+  diabetic: 'Diabético',
+  hypertensive: 'Bajo en sodio',
+  celiac: 'Sin gluten',
+  lactoseIntolerant: 'Sin lactosa',
+  vegan: 'Vegano',
+  sensitiveSkin: 'Piel sensible',
+  pregnancy: 'Embarazo',
+  athlete: 'Deportista',
+};
 
 const FEATURE_HIGHLIGHTS = [
   {
     icon: 'coffee',
     title: 'Alimentos y Bebidas',
-    description: 'Sellos nutricionales, azúcares, sodio, aditivos y alérgenos en segundos.',
+    tag: 'Sellos · Aditivos',
     bg: colors.status.successBg,
     color: colors.status.success,
   },
   {
     icon: 'droplet',
     title: 'Cosméticos e Higiene',
-    description: 'Entiende ingredientes INCI, fragancias, sulfatos y activos para tu piel.',
+    tag: 'INCI · Alérgenos',
     bg: colors.status.infoBg,
     color: colors.status.info,
   },
   {
     icon: 'activity',
-    title: 'Suplementos y Medicamentos OTC',
-    description: 'Revisa principios activos, pureza y advertencias de etiqueta al instante.',
+    title: 'Suplementos y OTC',
+    tag: 'Activos · Pureza',
     bg: colors.status.warningBg,
     color: colors.status.warning,
   },
 ];
 
-const TRANSPARENCY_POINTS = [
+const TRUST_PILLS = [
   {
     icon: 'book-open',
-    title: 'Fuentes públicas abiertas',
-    description:
-      'Consultamos Open Food Facts, Open Beauty Facts, OpenFDA/DailyMed y Wikipedia para mostrarte información clara.',
+    title: 'Fuentes abiertas',
+    meta: 'Open Food Facts · Open Beauty Facts · OpenFDA',
   },
   {
     icon: 'lock',
-    title: 'Privacidad local primero',
-    description:
-      'Tu perfil de salud, historial y favoritos permanecen en tu dispositivo. La cámara solo lee códigos de barras localmente.',
-  },
-  {
-    icon: 'info',
-    title: 'Verifica siempre el envase',
-    description:
-      'Las fórmulas pueden cambiar sin aviso. Ante alergias severas o condiciones médicas, revisa la etiqueta física y consulta a un especialista.',
+    title: 'Privacidad local',
+    meta: 'Tu perfil e historial viven en tu dispositivo',
   },
 ];
 
@@ -62,6 +65,7 @@ const TOTAL_STEPS = 3;
 
 const OnboardingScreen = () => {
   const { completeOnboarding } = useApp();
+  const { isCompact, isTablet, horizontalPadding, containerStyle } = useResponsive();
   const [step, setStep] = useState(0);
   const [selectedProfile, setSelectedProfile] = useState({ ...DEFAULT_PROFILE });
   const [submitting, setSubmitting] = useState(false);
@@ -81,7 +85,9 @@ const OnboardingScreen = () => {
     try {
       await completeOnboarding(selectedProfile);
     } catch (error) {
-      console.warn('[OnboardingScreen] Error completing onboarding:', error);
+      if (__DEV__) {
+        console.warn('[OnboardingScreen] Error completing onboarding:', error);
+      }
       setSubmitting(false);
     }
   };
@@ -100,31 +106,38 @@ const OnboardingScreen = () => {
     }
   };
 
+  const onboardingContainer = [
+    containerStyle,
+    isTablet && styles.tabletContentWrap,
+  ];
+
   const renderStepWelcome = () => (
     <View style={styles.stepContent}>
       <View style={styles.heroBadge}>
         <View style={styles.heroIconCircle}>
-          <Feather name="shield" size={38} color={colors.primary} />
+          <Feather name="shield" size={34} color={colors.primary} />
         </View>
         <View style={styles.brandPill}>
           <Text style={styles.brandPillText}>SALUDAPPBLE</Text>
         </View>
       </View>
 
-      <Text style={styles.title}>Escanea y entiende lo que consumes</Text>
-      <Text style={styles.subtitle}>
-        Transparencia instantánea en ingredientes y etiquetas para tomar decisiones más informadas todos los días.
+      <Text style={[styles.title, styles.titleCentered, isCompact && styles.titleCompact]}>
+        Entiende lo que consumes
+      </Text>
+      <Text style={[styles.subtitle, styles.subtitleCentered]}>
+        Escanea cualquier etiqueta y evalúa sus ingredientes al instante.
       </Text>
 
       <View style={styles.featureList}>
         {FEATURE_HIGHLIGHTS.map((item) => (
           <View key={item.title} style={styles.featureCard}>
             <View style={[styles.featureIconBox, { backgroundColor: item.bg }]}>
-              <Feather name={item.icon} size={20} color={item.color} />
+              <Feather name={item.icon} size={19} color={item.color} />
             </View>
             <View style={styles.featureTextWrap}>
               <Text style={styles.featureTitle}>{item.title}</Text>
-              <Text style={styles.featureDescription}>{item.description}</Text>
+              <Text style={styles.featureTag}>{item.tag}</Text>
             </View>
           </View>
         ))}
@@ -136,34 +149,43 @@ const OnboardingScreen = () => {
     <View style={styles.stepContent}>
       <View style={styles.stepHeaderRow}>
         <View style={styles.stepIconSmall}>
-          <Feather name="sliders" size={22} color={colors.primary} />
+          <Feather name="sliders" size={20} color={colors.primary} />
         </View>
-        <View style={styles.countBadge}>
-          <Text style={styles.countBadgeText}>
+        <View style={[styles.countBadge, activeCount > 0 && styles.countBadgeActive]}>
+          <Text
+            style={[
+              styles.countBadgeText,
+              activeCount > 0 && styles.countBadgeTextActive,
+            ]}
+          >
             {activeCount === 0
               ? 'Opcional'
-              : `${activeCount} seleccionado${activeCount > 1 ? 's' : ''}`}
+              : `${activeCount} activo${activeCount > 1 ? 's' : ''}`}
           </Text>
         </View>
       </View>
 
-      <Text style={styles.title}>Personaliza tu Perfil de Salud</Text>
+      <Text style={[styles.title, isCompact && styles.titleCompact]}>
+        Tu perfil de salud
+      </Text>
       <Text style={styles.subtitle}>
-        Elige tus objetivos o sensibilidades para resaltar alertas relevantes al escanear. Puedes ajustarlo en cualquier momento.
+        Activa tus filtros para recibir alertas al escanear.
       </Text>
 
       <View style={styles.profileGrid}>
         {PROFILE_OPTIONS.map((option) => {
           const isSelected = Boolean(selectedProfile[option.key]);
+          const shortLabel = SHORT_PROFILE_LABELS[option.key] || option.label;
+
           return (
-            <TouchableOpacity
+            <PressableScale
               key={option.key}
               style={[
                 styles.profileChip,
                 isSelected && styles.profileChipSelected,
               ]}
               onPress={() => toggleProfileOption(option.key)}
-              activeOpacity={0.75}
+              scaleTo={0.96}
               accessibilityRole="checkbox"
               accessibilityState={{ checked: isSelected }}
             >
@@ -176,35 +198,31 @@ const OnboardingScreen = () => {
                 >
                   <Feather
                     name={option.icon || 'check-circle'}
-                    size={18}
-                    color={isSelected ? colors.white : colors.primary}
+                    size={16}
+                    color={isSelected ? colors.white : colors.primaryDark}
                   />
                 </View>
+
                 <View
                   style={[
-                    styles.checkCircle,
-                    isSelected && styles.checkCircleSelected,
+                    styles.checkDot,
+                    isSelected && styles.checkDotSelected,
                   ]}
                 >
-                  {isSelected && (
-                    <Feather name="check" size={12} color={colors.white} />
-                  )}
+                  {isSelected && <Feather name="check" size={11} color={colors.white} />}
                 </View>
               </View>
+
               <Text
                 style={[
                   styles.profileChipLabel,
                   isSelected && styles.profileChipLabelSelected,
                 ]}
+                numberOfLines={1}
               >
-                {option.label}
+                {shortLabel}
               </Text>
-              {Boolean(option.description) && (
-                <Text style={styles.profileChipDesc} numberOfLines={2}>
-                  {option.description}
-                </Text>
-              )}
-            </TouchableOpacity>
+            </PressableScale>
           );
         })}
       </View>
@@ -214,33 +232,37 @@ const OnboardingScreen = () => {
   const renderStepDisclaimer = () => (
     <View style={styles.stepContent}>
       <View style={styles.stepIconLarge}>
-        <Feather name="check-circle" size={34} color={colors.primary} />
+        <Feather name="check-circle" size={30} color={colors.primary} />
       </View>
 
-      <Text style={styles.title}>Transparencia y Aviso Importante</Text>
+      <Text style={[styles.title, isCompact && styles.titleCompact]}>
+        Aviso transparente
+      </Text>
       <Text style={styles.subtitle}>
-        Queremos que sepas exactamente cómo funciona SaludAppble y de dónde vienen los datos que consultas.
+        Información clara de fuentes abiertas, sin reemplazar consejo médico.
       </Text>
 
       <View style={styles.disclaimerCallout}>
         <View style={styles.disclaimerCalloutHeader}>
-          <Feather name="alert-circle" size={18} color={colors.status.warning} />
-          <Text style={styles.disclaimerCalloutTitle}>Uso informativo</Text>
+          <Feather name="alert-circle" size={16} color={colors.status.warning} />
+          <Text style={styles.disclaimerCalloutTitle}>Solo uso orientativo</Text>
         </View>
         <Text style={styles.disclaimerCalloutBody}>
-          SaludAppble usa fuentes públicas como Open Food Facts, Open Beauty Facts y OpenFDA/DailyMed y no reemplaza consejo médico.
+          Verifica siempre la etiqueta física ante alergias o condiciones médicas.
         </Text>
       </View>
 
-      <View style={styles.transparencyList}>
-        {TRANSPARENCY_POINTS.map((point) => (
-          <View key={point.title} style={styles.transparencyRow}>
-            <View style={styles.transparencyIcon}>
-              <Feather name={point.icon} size={18} color={colors.primaryDark} />
+      <View style={styles.trustList}>
+        {TRUST_PILLS.map((item) => (
+          <View key={item.title} style={styles.trustRow}>
+            <View style={styles.trustIcon}>
+              <Feather name={item.icon} size={17} color={colors.primaryDark} />
             </View>
-            <View style={styles.transparencyTextWrap}>
-              <Text style={styles.transparencyTitle}>{point.title}</Text>
-              <Text style={styles.transparencyDesc}>{point.description}</Text>
+            <View style={styles.trustTextWrap}>
+              <Text style={styles.trustTitle}>{item.title}</Text>
+              <Text style={styles.trustMeta} numberOfLines={1}>
+                {item.meta}
+              </Text>
             </View>
           </View>
         ))}
@@ -250,7 +272,13 @@ const OnboardingScreen = () => {
 
   return (
     <SafeAreaView style={styles.container}>
-      <View style={styles.topBar}>
+      <View
+        style={[
+          styles.topBar,
+          onboardingContainer,
+          { paddingHorizontal: horizontalPadding + 4 },
+        ]}
+      >
         <View style={styles.dotsRow}>
           {[0, 1, 2].map((index) => (
             <View
@@ -265,20 +293,25 @@ const OnboardingScreen = () => {
         </View>
 
         {step < TOTAL_STEPS - 1 ? (
-          <TouchableOpacity
+          <PressableScale
             onPress={handleComplete}
             disabled={submitting}
             hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            scaleTo={0.95}
           >
             <Text style={styles.skipText}>Omitir</Text>
-          </TouchableOpacity>
+          </PressableScale>
         ) : (
-          <Text style={styles.stepCounter}>Paso 3 de 3</Text>
+          <Text style={styles.stepCounter}>3 / 3</Text>
         )}
       </View>
 
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          onboardingContainer,
+          { paddingHorizontal: horizontalPadding + 4 },
+        ]}
         showsVerticalScrollIndicator={false}
       >
         {step === 0 && renderStepWelcome()}
@@ -286,42 +319,49 @@ const OnboardingScreen = () => {
         {step === 2 && renderStepDisclaimer()}
       </ScrollView>
 
-      <View style={styles.footer}>
-        {step > 0 ? (
-          <TouchableOpacity
-            style={styles.backButton}
-            onPress={handleBack}
-            disabled={submitting}
-            activeOpacity={0.75}
-          >
-            <Feather name="chevron-left" size={20} color={colors.text.primary} />
-            <Text style={styles.backButtonText}>Atrás</Text>
-          </TouchableOpacity>
-        ) : (
-          <View style={styles.backSpacer} />
-        )}
-
-        <TouchableOpacity
-          style={[styles.primaryButton, submitting && styles.buttonDisabled]}
-          onPress={handleNext}
-          disabled={submitting}
-          activeOpacity={0.85}
+      <View style={styles.footerOuter}>
+        <View
+          style={[
+            styles.footerInner,
+            onboardingContainer,
+            { paddingHorizontal: horizontalPadding + 4 },
+          ]}
         >
-          {submitting ? (
-            <ActivityIndicator size="small" color={colors.white} />
-          ) : (
-            <>
-              <Text style={styles.primaryButtonText}>
-                {step === TOTAL_STEPS - 1 ? 'Comenzar' : 'Siguiente'}
-              </Text>
-              <Feather
-                name={step === TOTAL_STEPS - 1 ? 'check' : 'arrow-right'}
-                size={18}
-                color={colors.white}
-              />
-            </>
+          {step > 0 && (
+            <PressableScale
+              style={styles.backButton}
+              onPress={handleBack}
+              disabled={submitting}
+              scaleTo={0.96}
+              accessibilityRole="button"
+              accessibilityLabel="Atrás"
+            >
+              <Feather name="chevron-left" size={20} color={colors.text.primary} />
+            </PressableScale>
           )}
-        </TouchableOpacity>
+
+          <PressableScale
+            style={[styles.primaryButton, submitting && styles.buttonDisabled]}
+            onPress={handleNext}
+            disabled={submitting}
+            scaleTo={0.98}
+          >
+            {submitting ? (
+              <ActivityIndicator size="small" color={colors.white} />
+            ) : (
+              <>
+                <Text style={styles.primaryButtonText}>
+                  {step === TOTAL_STEPS - 1 ? 'Comenzar' : 'Siguiente'}
+                </Text>
+                <Feather
+                  name={step === TOTAL_STEPS - 1 ? 'check' : 'arrow-right'}
+                  size={18}
+                  color={colors.white}
+                />
+              </>
+            )}
+          </PressableScale>
+        </View>
       </View>
     </SafeAreaView>
   );
@@ -332,11 +372,13 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.background,
   },
+  tabletContentWrap: {
+    maxWidth: 560,
+  },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
     paddingTop: spacing.md,
     paddingBottom: spacing.sm,
   },
@@ -361,17 +403,18 @@ const styles = StyleSheet.create({
     backgroundColor: colors.primary,
   },
   skipText: {
-    ...typography.bodyBold,
+    ...typography.caption,
     color: colors.text.secondary,
-    fontSize: 15,
+    fontWeight: '700',
+    fontSize: 14,
   },
   stepCounter: {
     ...typography.caption,
     color: colors.text.light,
-    fontWeight: '600',
+    fontWeight: '700',
   },
   scrollContent: {
-    paddingHorizontal: spacing.lg,
+    flexGrow: 1,
     paddingTop: spacing.md,
     paddingBottom: spacing.xl,
   },
@@ -384,9 +427,9 @@ const styles = StyleSheet.create({
     marginBottom: spacing.lg,
   },
   heroIconCircle: {
-    width: 84,
-    height: 84,
-    borderRadius: 42,
+    width: 76,
+    height: 76,
+    borderRadius: 38,
     backgroundColor: colors.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
@@ -397,47 +440,57 @@ const styles = StyleSheet.create({
   },
   brandPill: {
     backgroundColor: colors.premium.dark,
-    paddingHorizontal: 14,
-    paddingVertical: 5,
+    paddingHorizontal: 13,
+    paddingVertical: 4,
     borderRadius: radii.full,
   },
   brandPillText: {
     ...typography.micro,
     color: colors.premium.textLight,
     fontWeight: '700',
-    letterSpacing: 1.4,
+    letterSpacing: 1.3,
   },
   title: {
     ...typography.h1,
     color: colors.text.primary,
-    marginBottom: spacing.sm,
+    marginBottom: spacing.xs + 2,
+  },
+  titleCompact: {
+    fontSize: 24,
+    lineHeight: 30,
+  },
+  titleCentered: {
+    textAlign: 'center',
   },
   subtitle: {
     ...typography.body,
     color: colors.text.secondary,
-    lineHeight: 23,
     marginBottom: spacing.lg,
   },
+  subtitleCentered: {
+    textAlign: 'center',
+  },
   featureList: {
-    gap: 12,
+    gap: 10,
   },
   featureCard: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     backgroundColor: colors.surface,
-    padding: spacing.md,
+    paddingVertical: 13,
+    paddingHorizontal: 14,
     borderRadius: radii.lg,
     borderWidth: 1,
     borderColor: colors.border,
     ...shadows.sm,
   },
   featureIconBox: {
-    width: 42,
-    height: 42,
+    width: 40,
+    height: 40,
     borderRadius: radii.md,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: spacing.md,
+    marginRight: spacing.md - 2,
   },
   featureTextWrap: {
     flex: 1,
@@ -445,12 +498,12 @@ const styles = StyleSheet.create({
   featureTitle: {
     ...typography.bodyBold,
     color: colors.text.primary,
-    marginBottom: 3,
+    fontSize: 15,
   },
-  featureDescription: {
-    ...typography.caption,
+  featureTag: {
+    ...typography.micro,
     color: colors.text.secondary,
-    lineHeight: 19,
+    marginTop: 2,
   },
   stepHeaderRow: {
     flexDirection: 'row',
@@ -459,16 +512,16 @@ const styles = StyleSheet.create({
     marginBottom: spacing.md,
   },
   stepIconSmall: {
-    width: 46,
-    height: 46,
+    width: 44,
+    height: 44,
     borderRadius: radii.md,
     backgroundColor: colors.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
   },
   stepIconLarge: {
-    width: 64,
-    height: 64,
+    width: 60,
+    height: 60,
     borderRadius: radii.lg,
     backgroundColor: colors.primarySoft,
     alignItems: 'center',
@@ -476,15 +529,22 @@ const styles = StyleSheet.create({
     marginBottom: spacing.md,
   },
   countBadge: {
-    backgroundColor: colors.primarySoft,
+    backgroundColor: colors.surfaceAlt,
     paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingVertical: 5,
     borderRadius: radii.full,
+  },
+  countBadgeActive: {
+    backgroundColor: colors.primarySoft,
   },
   countBadgeText: {
     ...typography.caption,
-    color: colors.primaryDark,
+    color: colors.text.secondary,
     fontWeight: '700',
+    fontSize: 12,
+  },
+  countBadgeTextActive: {
+    color: colors.primaryDark,
   },
   profileGrid: {
     flexDirection: 'row',
@@ -493,12 +553,14 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   profileChip: {
-    width: '48.3%',
+    width: '48.4%',
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
-    padding: spacing.md,
+    paddingVertical: 12,
+    paddingHorizontal: 13,
     borderWidth: 1.5,
     borderColor: colors.border,
+    gap: 9,
     ...shadows.sm,
   },
   profileChipSelected: {
@@ -509,12 +571,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: spacing.sm,
   },
   profileChipIcon: {
-    width: 36,
-    height: 36,
-    borderRadius: radii.md,
+    width: 32,
+    height: 32,
+    borderRadius: radii.sm,
     backgroundColor: colors.surfaceAlt,
     alignItems: 'center',
     justifyContent: 'center',
@@ -522,9 +583,18 @@ const styles = StyleSheet.create({
   profileChipIconSelected: {
     backgroundColor: colors.primary,
   },
-  checkCircle: {
-    width: 22,
-    height: 22,
+  profileChipLabel: {
+    ...typography.caption,
+    color: colors.text.primary,
+    fontWeight: '700',
+    fontSize: 14,
+  },
+  profileChipLabelSelected: {
+    color: colors.primaryDark,
+  },
+  checkDot: {
+    width: 18,
+    height: 18,
     borderRadius: radii.full,
     borderWidth: 1.5,
     borderColor: colors.border,
@@ -532,23 +602,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: colors.surface,
   },
-  checkCircleSelected: {
+  checkDotSelected: {
     backgroundColor: colors.primary,
     borderColor: colors.primary,
-  },
-  profileChipLabel: {
-    ...typography.bodyBold,
-    color: colors.text.primary,
-    fontSize: 15,
-    marginBottom: 3,
-  },
-  profileChipLabelSelected: {
-    color: colors.primaryDark,
-  },
-  profileChipDesc: {
-    ...typography.micro,
-    color: colors.text.secondary,
-    lineHeight: 16,
   },
   disclaimerCallout: {
     backgroundColor: colors.status.warningBg,
@@ -556,87 +612,78 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     borderWidth: 1,
     borderColor: '#FDE68A',
-    marginBottom: spacing.lg,
+    marginBottom: spacing.md,
   },
   disclaimerCalloutHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    marginBottom: 6,
+    gap: 7,
+    marginBottom: 4,
   },
   disclaimerCalloutTitle: {
     ...typography.bodyBold,
     color: '#92400E',
-    fontSize: 15,
+    fontSize: 14,
   },
   disclaimerCalloutBody: {
-    ...typography.body,
+    ...typography.caption,
     color: '#78350F',
-    fontSize: 14,
-    lineHeight: 21,
+    fontSize: 13,
+    lineHeight: 19,
   },
-  transparencyList: {
-    gap: 12,
+  trustList: {
+    gap: 10,
   },
-  transparencyRow: {
+  trustRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     backgroundColor: colors.surface,
-    padding: spacing.md,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
     borderRadius: radii.lg,
     borderWidth: 1,
     borderColor: colors.border,
   },
-  transparencyIcon: {
+  trustIcon: {
     width: 36,
     height: 36,
     borderRadius: radii.md,
     backgroundColor: colors.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: spacing.md,
+    marginRight: 12,
   },
-  transparencyTextWrap: {
+  trustTextWrap: {
     flex: 1,
   },
-  transparencyTitle: {
+  trustTitle: {
     ...typography.bodyBold,
     color: colors.text.primary,
-    fontSize: 15,
-    marginBottom: 2,
+    fontSize: 14,
   },
-  transparencyDesc: {
-    ...typography.caption,
+  trustMeta: {
+    ...typography.micro,
     color: colors.text.secondary,
-    lineHeight: 19,
+    marginTop: 2,
   },
-  footer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
+  footerOuter: {
     backgroundColor: colors.surface,
     borderTopWidth: 1,
     borderTopColor: colors.borderLight,
-    gap: 12,
   },
-  backButton: {
+  footerInner: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 14,
-    paddingHorizontal: 14,
+    paddingVertical: spacing.md,
+    gap: 10,
+  },
+  backButton: {
+    width: 48,
+    height: 48,
     borderRadius: radii.md,
     backgroundColor: colors.surfaceAlt,
-    gap: 4,
-  },
-  backButtonText: {
-    ...typography.bodyBold,
-    color: colors.text.primary,
-    fontSize: 15,
-  },
-  backSpacer: {
-    width: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   primaryButton: {
     flex: 1,
@@ -644,7 +691,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.primary,
-    paddingVertical: 15,
+    height: 48,
     paddingHorizontal: spacing.lg,
     borderRadius: radii.md,
     gap: 8,

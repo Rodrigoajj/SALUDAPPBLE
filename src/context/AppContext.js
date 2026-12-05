@@ -23,6 +23,7 @@ const AppContext = createContext(null);
  */
 export function AppProvider({ children }) {
   const [isPremium, setIsPremium] = useState(Boolean(RevenueCatService.isUserPremium));
+  const [isDevProMode, setIsDevProModeState] = useState(Boolean(RevenueCatService.isDevProOverride));
   const [offerings, setOfferings] = useState([]);
   const [subscriptionLoading, setSubscriptionLoading] = useState(true);
   const [userProfile, setUserProfile] = useState(FALLBACK_PROFILE);
@@ -34,7 +35,8 @@ export function AppProvider({ children }) {
 
     const unsubscribeRC = RevenueCatService.addStatusListener((premiumStatus) => {
       if (isMounted) {
-        setIsPremium(Boolean(premiumStatus));
+        setIsPremium(Boolean(premiumStatus ?? RevenueCatService.isUserPremium));
+        setIsDevProModeState(Boolean(RevenueCatService.isDevProOverride));
       }
     });
 
@@ -80,7 +82,8 @@ export function AppProvider({ children }) {
           RevenueCatService.getOfferings(),
         ]);
         if (isMounted) {
-          setIsPremium(Boolean(status));
+          setIsPremium(Boolean(status || RevenueCatService.isUserPremium));
+          setIsDevProModeState(Boolean(RevenueCatService.isDevProOverride));
           setOfferings(Array.isArray(availablePackages) ? availablePackages : []);
         }
       } catch (err) {
@@ -112,8 +115,9 @@ export function AppProvider({ children }) {
         RevenueCatService.checkSubscriptionStatus(),
         RevenueCatService.getOfferings(),
       ]);
-      const premium = Boolean(status);
+      const premium = Boolean(status || RevenueCatService.isUserPremium);
       setIsPremium(premium);
+      setIsDevProModeState(Boolean(RevenueCatService.isDevProOverride));
       setOfferings(Array.isArray(availablePackages) ? availablePackages : []);
       return premium;
     } finally {
@@ -121,27 +125,38 @@ export function AppProvider({ children }) {
     }
   }, []);
 
+  const setDevProMode = useCallback(async (enabled) => {
+    const premiumStatus = await RevenueCatService.setDevProOverride(enabled);
+    setIsDevProModeState(Boolean(RevenueCatService.isDevProOverride));
+    setIsPremium(Boolean(RevenueCatService.isUserPremium));
+    return Boolean(premiumStatus);
+  }, []);
+
   const presentPaywall = useCallback(async () => {
     const result = await RevenueCatService.presentPaywall();
     setIsPremium(Boolean(RevenueCatService.isUserPremium));
+    setIsDevProModeState(Boolean(RevenueCatService.isDevProOverride));
     return result;
   }, []);
 
   const purchasePackage = useCallback(async (pkg) => {
     const result = await RevenueCatService.purchasePackage(pkg);
     setIsPremium(Boolean(RevenueCatService.isUserPremium));
+    setIsDevProModeState(Boolean(RevenueCatService.isDevProOverride));
     return result;
   }, []);
 
   const restorePurchases = useCallback(async () => {
     const result = await RevenueCatService.restorePurchases();
     setIsPremium(Boolean(RevenueCatService.isUserPremium));
+    setIsDevProModeState(Boolean(RevenueCatService.isDevProOverride));
     return result;
   }, []);
 
   const presentCustomerCenter = useCallback(async () => {
     const result = await RevenueCatService.presentCustomerCenter();
     setIsPremium(Boolean(RevenueCatService.isUserPremium));
+    setIsDevProModeState(Boolean(RevenueCatService.isDevProOverride));
     return result;
   }, []);
 
@@ -164,6 +179,8 @@ export function AppProvider({ children }) {
   const value = useMemo(
     () => ({
       isPremium,
+      isDevProMode,
+      setDevProMode,
       offerings,
       subscriptionLoading,
       refreshSubscription,
@@ -179,6 +196,8 @@ export function AppProvider({ children }) {
     }),
     [
       isPremium,
+      isDevProMode,
+      setDevProMode,
       offerings,
       subscriptionLoading,
       refreshSubscription,

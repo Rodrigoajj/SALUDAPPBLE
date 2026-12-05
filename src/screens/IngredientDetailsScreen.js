@@ -4,57 +4,70 @@ import {
   Text,
   StyleSheet,
   ScrollView,
-  ActivityIndicator,
   Image,
-  TouchableOpacity,
   Linking,
   Alert,
+  Platform,
 } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { colors, spacing, radii, shadows, typography } from '../styles/theme';
 import AIService from '../services/AIService';
 import WikiService from '../services/WikiService';
+import { useResponsive, PressableScale, SkeletonBox } from '../utils/responsive';
 
 const getSafetyMeta = (safety) => {
   switch (safety) {
     case 'good':
       return {
-        label: 'Seguro / Beneficioso',
+        label: 'Seguro',
         color: colors.status.success,
         bg: colors.status.successBg,
         icon: 'check-circle',
       };
     case 'bad':
       return {
-        label: 'Precaución / Evitar',
+        label: 'Atención',
         color: colors.status.error,
         bg: colors.status.errorBg,
         icon: 'alert-triangle',
       };
     case 'neutral':
       return {
-        label: 'Uso moderado / Neutro',
+        label: 'Moderado',
         color: colors.status.warning,
         bg: colors.status.warningBg,
         icon: 'info',
       };
     default:
       return {
-        label: 'En evaluación',
-        color: colors.status.info,
-        bg: colors.status.infoBg,
+        label: 'Sin clasificar',
+        color: colors.text.secondary,
+        bg: colors.surfaceAlt,
         icon: 'help-circle',
       };
   }
 };
 
+const GENERIC_FALLBACK_SNIPPETS = [
+  'según las indicaciones de la etiqueta',
+  'declarado en la etiqueta',
+  'componente declarado en la fórmula',
+  'sin alertas críticas registradas en nuestra base local',
+];
+
+const isGenericBoilerplate = (value) => {
+  if (!value) return true;
+  const lower = String(value).trim().toLowerCase();
+  return GENERIC_FALLBACK_SNIPPETS.some((snippet) => lower.includes(snippet));
+};
+
 const InfoSection = ({ title, icon, iconColor = colors.primary, accentBg, children }) => (
   <View style={[styles.section, accentBg && { backgroundColor: accentBg }]}>
     <View style={styles.sectionHeader}>
-      <Feather name={icon} size={18} color={iconColor} />
+      <Feather name={icon} size={16} color={iconColor} />
       <Text style={styles.sectionTitle}>{title}</Text>
     </View>
-    <View style={styles.sectionContent}>{children}</View>
+    <View>{children}</View>
   </View>
 );
 
@@ -67,23 +80,19 @@ const WikiSection = ({ info }) => {
       const canOpen = await Linking.canOpenURL(info.wikiUrl);
       if (canOpen) {
         await Linking.openURL(info.wikiUrl);
-      } else {
-        Alert.alert(
-          'Enlace no disponible',
-          'No se pudo abrir el artículo en el navegador de este dispositivo.'
-        );
+      } else if (Platform.OS !== 'web') {
+        Alert.alert('Enlace no disponible', 'No se pudo abrir Wikipedia.');
       }
     } catch (_err) {
-      Alert.alert(
-        'No se pudo abrir el enlace',
-        'Ocurrió un problema al abrir el artículo de Wikipedia.'
-      );
+      if (Platform.OS !== 'web') {
+        Alert.alert('Enlace no disponible', 'No se pudo abrir Wikipedia.');
+      }
     }
   };
 
   return (
     <InfoSection
-      title={info.wikiTitle ? `Referencia: ${info.wikiTitle}` : 'Referencia Wikipedia'}
+      title={info.wikiTitle || 'Wikipedia'}
       icon="book-open"
       iconColor={colors.status.info}
     >
@@ -99,14 +108,16 @@ const WikiSection = ({ info }) => {
       )}
       <Text style={styles.bodyText}>{info.wikiDescription}</Text>
       {!!info.wikiUrl && (
-        <TouchableOpacity
+        <PressableScale
           style={styles.wikiLinkBtn}
+          scaleTo={0.96}
           onPress={handleOpenWiki}
-          activeOpacity={0.75}
+          accessibilityRole="link"
+          accessibilityLabel="Abrir artículo en Wikipedia"
         >
-          <Text style={styles.wikiLinkText}>Fuente: Wikipedia</Text>
+          <Text style={styles.wikiLinkText}>Wikipedia</Text>
           <Feather name="external-link" size={13} color={colors.primaryDark} />
-        </TouchableOpacity>
+        </PressableScale>
       )}
     </InfoSection>
   );
@@ -115,6 +126,7 @@ const WikiSection = ({ info }) => {
 const IngredientDetailsScreen = ({ route, navigation }) => {
   const { ingredientName = '', category = 'general' } = route?.params || {};
   const cleanName = String(ingredientName || '').trim();
+  const { horizontalPadding, containerStyle } = useResponsive();
 
   const [info, setInfo] = useState(null);
   const [wikiLoading, setWikiLoading] = useState(false);
@@ -134,11 +146,11 @@ const IngredientDetailsScreen = ({ route, navigation }) => {
       };
     }
 
-    // 1. Immediate unified ingredient classification lookup (guaranteed 100% parity with chips)
+    // 1. Unified single-source-of-truth lookup (100% parity with chips)
     const localData = AIService.getIngredientDetails(cleanName, category);
     setInfo(localData);
 
-    // 2. Async Wikipedia enrichment with unmount guard
+    // 2. Non-blocking Wikipedia reference enrichment
     setWikiLoading(true);
     WikiService.getIngredientDescription(cleanName)
       .then((wikiData) => {
@@ -173,94 +185,147 @@ const IngredientDetailsScreen = ({ route, navigation }) => {
     return (
       <View style={[styles.container, styles.center]}>
         <View style={styles.emptyIconCircle}>
-          <Feather name="info" size={32} color={colors.text.light} />
+          <Feather name="info" size={28} color={colors.text.light} />
         </View>
         <Text style={styles.emptyTitle}>Ingrediente no especificado</Text>
-        <Text style={styles.emptySubtitle}>
-          Selecciona un ingrediente desde la ficha de un producto para ver su análisis.
-        </Text>
-        <TouchableOpacity
+        <PressableScale
           style={styles.backBtn}
           onPress={() => navigation.canGoBack() && navigation.goBack()}
         >
           <Text style={styles.backBtnText}>Volver</Text>
-        </TouchableOpacity>
+        </PressableScale>
       </View>
     );
   }
 
   if (!info) {
     return (
-      <View style={[styles.container, styles.center]}>
-        <ActivityIndicator size="large" color={colors.primary} />
-        <Text style={styles.loadingText}>Analizando ingrediente...</Text>
+      <View style={styles.container}>
+        <View
+          style={[
+            styles.content,
+            containerStyle,
+            { paddingHorizontal: horizontalPadding },
+          ]}
+        >
+          <SkeletonBox width="100%" height={148} borderRadius={radii.lg} />
+          <SkeletonBox
+            width="100%"
+            height={110}
+            borderRadius={radii.lg}
+            style={{ marginTop: spacing.md }}
+          />
+        </View>
       </View>
     );
   }
 
   const safetyMeta = getSafetyMeta(info.safety);
-  const benefitsList = Array.isArray(info.benefits)
-    ? info.benefits.filter(Boolean)
-    : info.benefits
-      ? [String(info.benefits)]
-      : [];
+  const isUnclassifiedUnknown = !info.isKnown && info.safety === 'unknown';
+
+  const heroDescription = isUnclassifiedUnknown
+    ? info.wikiDescription
+      ? 'Sin clasificación local todavía.'
+      : 'Sin ficha local todavía. Revisa la etiqueta del envase.'
+    : info.description;
+
+  const benefitsList = (
+    Array.isArray(info.benefits)
+      ? info.benefits.filter(Boolean)
+      : info.benefits
+        ? [String(info.benefits)]
+        : []
+  ).filter((b) => info.isKnown || !isGenericBoilerplate(b));
+
+  const showDosage =
+    !isUnclassifiedUnknown &&
+    Boolean(info.dosage) &&
+    (info.isKnown || !isGenericBoilerplate(info.dosage));
+
+  const showBenefits = !isUnclassifiedUnknown && benefitsList.length > 0;
+
+  const showRisks =
+    !isUnclassifiedUnknown &&
+    Boolean(info.risks) &&
+    (info.isKnown || !isGenericBoilerplate(info.risks));
+
+  const showSources =
+    !isUnclassifiedUnknown &&
+    Boolean(info.sources) &&
+    (info.isKnown || !isGenericBoilerplate(info.sources));
 
   return (
     <ScrollView
       style={styles.container}
-      contentContainerStyle={styles.content}
+      contentContainerStyle={[
+        styles.content,
+        containerStyle,
+        { paddingHorizontal: horizontalPadding },
+      ]}
       showsVerticalScrollIndicator={false}
     >
-      {/* Header Card */}
+      {/* Clean Hero Card */}
       <View style={[styles.headerCard, { borderTopColor: safetyMeta.color }]}>
-        <View style={styles.headerTop}>
-          <View style={[styles.iconBadge, { backgroundColor: safetyMeta.bg }]}>
-            <Feather name={safetyMeta.icon} size={28} color={safetyMeta.color} />
+        <View style={styles.pillRow}>
+          <View style={[styles.safetyPill, { backgroundColor: safetyMeta.bg }]}>
+            <Feather name={safetyMeta.icon} size={12} color={safetyMeta.color} />
+            <Text style={[styles.safetyPillText, { color: safetyMeta.color }]}>
+              {safetyMeta.label}
+            </Text>
           </View>
 
-          <View style={styles.headerCopy}>
-            <Text style={styles.ingredientName}>{info.name || cleanName}</Text>
-            {!!info.category && (
-              <Text style={styles.ingredientCategory}>{info.category}</Text>
-            )}
-            <View style={[styles.safetyPill, { backgroundColor: safetyMeta.bg }]}>
-              <View style={[styles.safetyDot, { backgroundColor: safetyMeta.color }]} />
-              <Text style={[styles.safetyPillText, { color: safetyMeta.color }]}>
-                {safetyMeta.label}
+          {!!info.category && (
+            <View style={styles.categoryTag}>
+              <Text style={styles.categoryTagText} numberOfLines={1}>
+                {info.category}
               </Text>
             </View>
-          </View>
+          )}
         </View>
 
-        {!!info.description && (
-          <Text style={styles.description}>{info.description}</Text>
+        <Text style={styles.ingredientName}>{info.name || cleanName}</Text>
+
+        {!!heroDescription && (
+          <Text style={styles.description}>{heroDescription}</Text>
         )}
       </View>
 
-      {/* Non-blocking Wikipedia Enrichment Indicator */}
+      {/* Subtle Shimmer Skeleton while Wikipedia loads */}
       {wikiLoading && !info.wikiDescription && (
-        <View style={styles.wikiLoadingBanner}>
-          <ActivityIndicator size="small" color={colors.primary} />
-          <Text style={styles.wikiLoadingText}>
-            Buscando referencia complementaria en Wikipedia...
-          </Text>
+        <View style={styles.wikiSkeletonCard}>
+          <View style={styles.wikiSkeletonHeader}>
+            <SkeletonBox width={18} height={18} borderRadius={radii.full} />
+            <SkeletonBox width={110} height={14} borderRadius={radii.sm} />
+          </View>
+          <SkeletonBox width="100%" height={13} borderRadius={radii.sm} />
+          <SkeletonBox
+            width="92%"
+            height={13}
+            borderRadius={radii.sm}
+            style={{ marginTop: 8 }}
+          />
+          <SkeletonBox
+            width="68%"
+            height={13}
+            borderRadius={radii.sm}
+            style={{ marginTop: 8 }}
+          />
         </View>
       )}
 
-      {/* Wikipedia Card */}
+      {/* Wikipedia Reference Card */}
       {!!info.wikiDescription && <WikiSection info={info} />}
 
-      {/* Dosage */}
-      {!!info.dosage && (
-        <InfoSection title="Dosis y Uso Recomendado" icon="activity">
+      {/* Curated / Classified Details (hidden for unclassified unknown ingredients) */}
+      {showDosage && (
+        <InfoSection title="Dosis" icon="activity">
           <Text style={styles.bodyText}>{info.dosage}</Text>
         </InfoSection>
       )}
 
-      {/* Benefits Bullets */}
-      {benefitsList.length > 0 && (
+      {showBenefits && (
         <InfoSection
-          title="Beneficios Principales"
+          title="Beneficios"
           icon="thumbs-up"
           iconColor={colors.status.success}
         >
@@ -274,7 +339,7 @@ const IngredientDetailsScreen = ({ route, navigation }) => {
             >
               <Feather
                 name="check"
-                size={15}
+                size={14}
                 color={colors.status.success}
                 style={styles.bulletIcon}
               />
@@ -284,10 +349,9 @@ const IngredientDetailsScreen = ({ route, navigation }) => {
         </InfoSection>
       )}
 
-      {/* Risks & Precautions */}
-      {!!info.risks && (
+      {showRisks && (
         <InfoSection
-          title="Riesgos y Precauciones"
+          title="Riesgos"
           icon="alert-circle"
           iconColor={info.safety === 'bad' ? colors.status.error : colors.status.warning}
           accentBg={info.safety === 'bad' ? colors.status.errorBg : undefined}
@@ -296,20 +360,14 @@ const IngredientDetailsScreen = ({ route, navigation }) => {
         </InfoSection>
       )}
 
-      {/* Common Sources */}
-      {!!info.sources && (
-        <InfoSection title="Fuentes Comunes" icon="layers">
+      {showSources && (
+        <InfoSection title="Fuentes" icon="layers">
           <Text style={styles.bodyText}>{info.sources}</Text>
         </InfoSection>
       )}
 
-      {/* Medical Disclaimer */}
-      <View style={styles.disclaimerBox}>
-        <Feather name="shield" size={15} color={colors.text.light} style={styles.disclaimerIcon} />
-        <Text style={styles.disclaimerText}>
-          Información educativa compilada por SaludAppble. No sustituye el diagnóstico ni la recomendación de un profesional de la salud.
-        </Text>
-      </View>
+      {/* Minimal 1-Line Footer */}
+      <Text style={styles.footerText}>SaludAppble · Info orientativa</Text>
     </ScrollView>
   );
 };
@@ -320,7 +378,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
   },
   content: {
-    padding: spacing.md,
+    paddingTop: spacing.md,
     paddingBottom: spacing.xl,
   },
   center: {
@@ -328,14 +386,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     padding: spacing.xl,
   },
-  loadingText: {
-    ...typography.body,
-    color: colors.text.secondary,
-    marginTop: spacing.md,
-  },
   emptyIconCircle: {
-    width: 68,
-    height: 68,
+    width: 60,
+    height: 60,
     borderRadius: radii.full,
     backgroundColor: colors.surfaceAlt,
     alignItems: 'center',
@@ -345,15 +398,8 @@ const styles = StyleSheet.create({
   emptyTitle: {
     ...typography.h3,
     color: colors.text.primary,
-    marginBottom: spacing.xs,
+    marginBottom: spacing.md,
     textAlign: 'center',
-  },
-  emptySubtitle: {
-    ...typography.caption,
-    color: colors.text.secondary,
-    textAlign: 'center',
-    lineHeight: 20,
-    marginBottom: spacing.lg,
   },
   backBtn: {
     backgroundColor: colors.primary,
@@ -368,82 +414,69 @@ const styles = StyleSheet.create({
   headerCard: {
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
-    padding: spacing.md + 4,
-    marginBottom: spacing.md,
-    borderTopWidth: 4,
+    padding: spacing.md + 2,
+    marginBottom: spacing.sm + 4,
+    borderTopWidth: 3.5,
     borderWidth: 1,
     borderColor: colors.borderLight,
-    ...shadows.md,
+    ...shadows.sm,
   },
-  headerTop: {
+  pillRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
-    marginBottom: spacing.md,
-  },
-  iconBadge: {
-    width: 56,
-    height: 56,
-    borderRadius: radii.full,
-    justifyContent: 'center',
     alignItems: 'center',
-    marginRight: spacing.md,
-  },
-  headerCopy: {
-    flex: 1,
-  },
-  ingredientName: {
-    ...typography.h2,
-    color: colors.text.primary,
-    lineHeight: 26,
-  },
-  ingredientCategory: {
-    ...typography.micro,
-    color: colors.text.light,
-    textTransform: 'uppercase',
-    fontWeight: '700',
-    letterSpacing: 0.8,
-    marginTop: 3,
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: spacing.sm + 2,
   },
   safetyPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'flex-start',
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: radii.full,
-    marginTop: spacing.sm,
-    gap: 6,
-  },
-  safetyDot: {
-    width: 7,
-    height: 7,
-    borderRadius: radii.full,
+    gap: 5,
   },
   safetyPillText: {
     ...typography.micro,
     fontWeight: '700',
   },
+  categoryTag: {
+    backgroundColor: colors.surfaceAlt,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: radii.full,
+    maxWidth: '65%',
+  },
+  categoryTagText: {
+    ...typography.micro,
+    color: colors.text.secondary,
+    fontWeight: '600',
+  },
+  ingredientName: {
+    ...typography.h2,
+    color: colors.text.primary,
+    lineHeight: 28,
+  },
   description: {
     ...typography.body,
+    fontSize: 14.5,
     color: colors.text.secondary,
-    lineHeight: 23,
+    lineHeight: 21,
+    marginTop: spacing.sm,
   },
-  wikiLoadingBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
+  wikiSkeletonCard: {
     backgroundColor: colors.surface,
-    borderRadius: radii.md,
-    paddingVertical: 10,
-    paddingHorizontal: spacing.md,
-    marginBottom: spacing.md,
+    borderRadius: radii.lg,
+    padding: spacing.md,
+    marginBottom: spacing.sm + 4,
     borderWidth: 1,
     borderColor: colors.borderLight,
   },
-  wikiLoadingText: {
-    ...typography.caption,
-    color: colors.text.secondary,
-    flex: 1,
+  wikiSkeletonHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 12,
   },
   wikiImageWrap: {
     backgroundColor: colors.surfaceAlt,
@@ -453,7 +486,7 @@ const styles = StyleSheet.create({
   },
   wikiImage: {
     width: '100%',
-    height: 160,
+    height: 156,
   },
   wikiLinkBtn: {
     flexDirection: 'row',
@@ -462,18 +495,20 @@ const styles = StyleSheet.create({
     gap: 5,
     marginTop: spacing.sm + 2,
     paddingVertical: 4,
+    paddingHorizontal: 8,
+    backgroundColor: colors.primarySoft,
+    borderRadius: radii.full,
   },
   wikiLinkText: {
-    ...typography.caption,
+    ...typography.micro,
     color: colors.primaryDark,
     fontWeight: '700',
-    textDecorationLine: 'underline',
   },
   section: {
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
     padding: spacing.md,
-    marginBottom: spacing.md,
+    marginBottom: spacing.sm + 4,
     borderWidth: 1,
     borderColor: colors.borderLight,
     ...shadows.sm,
@@ -481,30 +516,25 @@ const styles = StyleSheet.create({
   sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: spacing.sm + 2,
-    paddingBottom: spacing.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderLight,
-    gap: 8,
+    marginBottom: spacing.sm,
+    gap: 7,
   },
   sectionTitle: {
-    ...typography.h3,
+    ...typography.bodyBold,
+    fontSize: 15,
     color: colors.text.primary,
     flex: 1,
-  },
-  sectionContent: {
-    paddingTop: 2,
   },
   bodyText: {
     ...typography.body,
     fontSize: 14,
     color: colors.text.secondary,
-    lineHeight: 22,
+    lineHeight: 21,
   },
   bulletRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    marginBottom: spacing.sm,
+    marginBottom: 7,
   },
   bulletIcon: {
     marginTop: 3,
@@ -515,26 +545,13 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: colors.text.secondary,
     flex: 1,
-    lineHeight: 21,
+    lineHeight: 20,
   },
-  disclaimerBox: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'center',
-    marginTop: spacing.sm,
-    padding: spacing.md,
-    backgroundColor: colors.surfaceAlt,
-    borderRadius: radii.md,
-  },
-  disclaimerIcon: {
-    marginRight: 8,
-    marginTop: 2,
-  },
-  disclaimerText: {
+  footerText: {
     ...typography.micro,
     color: colors.text.light,
-    flex: 1,
-    lineHeight: 17,
+    textAlign: 'center',
+    marginTop: spacing.sm,
   },
 });
 

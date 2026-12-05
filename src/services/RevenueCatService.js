@@ -1,7 +1,9 @@
 import { Platform } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
-const IS_DEV =
-  typeof __DEV__ !== 'undefined' ? __DEV__ : process.env.NODE_ENV !== 'production';
+const DEV_PRO_KEY = '@saludappble_dev_pro_override';
+
+const isDevEnvironment = () => typeof __DEV__ !== 'undefined' && Boolean(__DEV__);
 
 const API_KEYS = {
   apple: (process.env.EXPO_PUBLIC_RC_APPLE_KEY || '').trim(),
@@ -9,11 +11,14 @@ const API_KEYS = {
 };
 
 export const ENTITLEMENT_ID = 'Saludappble Pro';
+export { DEV_PRO_KEY };
 
 class RevenueCatService {
   constructor() {
     this.isInitialized = false;
     this.isPremium = false;
+    this.devProOverride = false;
+    this._devProLoaded = false;
     this.customerInfo = null;
     this.Purchases = null;
     this.statusListeners = new Set();
@@ -28,11 +33,12 @@ class RevenueCatService {
   }
 
   _notifyListeners() {
+    const effectivePremium = this.isUserPremium;
     this.statusListeners.forEach((listener) => {
       try {
-        listener(this.isPremium, this.customerInfo);
+        listener(effectivePremium, this.customerInfo);
       } catch (err) {
-        if (IS_DEV) {
+        if (isDevEnvironment()) {
           console.warn('[RevenueCat] Status listener error:', err?.message || err);
         }
       }
@@ -49,73 +55,121 @@ class RevenueCatService {
     };
   }
 
+  async _loadDevProOverride() {
+    if (!isDevEnvironment()) {
+      this.devProOverride = false;
+      this._devProLoaded = true;
+      return false;
+    }
+
+    const previousEffective = this.isUserPremium;
+    try {
+      const stored = await AsyncStorage.getItem(DEV_PRO_KEY);
+      if (stored === 'true') {
+        this.devProOverride = true;
+      } else if (stored === 'false') {
+        this.devProOverride = false;
+      } else {
+        // Default to Pro enabled in __DEV__ when native RevenueCat is unavailable (e.g. Expo Go)
+        this.devProOverride = !this.Purchases;
+      }
+    } catch (_err) {
+      this.devProOverride = !this.Purchases;
+    } finally {
+      this._devProLoaded = true;
+    }
+
+    if (this.isUserPremium !== previousEffective) {
+      this._notifyListeners();
+    }
+
+    return this.devProOverride;
+  }
+
+  async setDevProOverride(enabled) {
+    if (!isDevEnvironment()) {
+      this.devProOverride = false;
+      return false;
+    }
+
+    const nextValue = Boolean(enabled);
+    this.devProOverride = nextValue;
+    this._devProLoaded = true;
+
+    try {
+      await AsyncStorage.setItem(DEV_PRO_KEY, nextValue ? 'true' : 'false');
+    } catch (err) {
+      console.warn('[RevenueCat] Failed to persist dev Pro override:', err?.message || err);
+    }
+
+    this._notifyListeners();
+    return this.isUserPremium;
+  }
+
   async configure() {
     if (this.isInitialized) return;
     if (this._configurePromise) return this._configurePromise;
 
     this._configurePromise = (async () => {
-      if (Platform.OS === 'web') {
-        if (IS_DEV) {
-          console.warn('[RevenueCat] Web platform detected; native IAP disabled.');
-        }
-        this.Purchases = null;
-        this.isInitialized = true;
-        return;
-      }
-
-      const apiKey = this._getApiKeyForPlatform();
-      if (!apiKey) {
-        if (IS_DEV) {
-          console.warn(
-            `[RevenueCat] Missing API key for platform "${Platform.OS}". Set EXPO_PUBLIC_RC_APPLE_KEY / EXPO_PUBLIC_RC_GOOGLE_KEY.`
-          );
-        }
-        this.Purchases = null;
-        this.isInitialized = true;
-        return;
-      }
-
       try {
-        const purchasesModule = require('react-native-purchases');
-        const Purchases = purchasesModule?.default || purchasesModule;
-        const LOG_LEVEL = purchasesModule?.LOG_LEVEL;
-
-        if (!Purchases || typeof Purchases.configure !== 'function') {
-          if (IS_DEV) {
-            console.warn('[RevenueCat] Native module unavailable (e.g. Expo Go).');
+        if (Platform.OS === 'web') {
+          if (isDevEnvironment()) {
+            console.warn('[RevenueCat] Web platform detected; native IAP disabled.');
           }
           this.Purchases = null;
-          this.isInitialized = true;
-          return;
+        } else {
+          const apiKey = this._getApiKeyForPlatform();
+          if (!apiKey) {
+            if (isDevEnvironment()) {
+              console.warn(
+                `[RevenueCat] Missing API key for platform "${Platform.OS}". Set EXPO_PUBLIC_RC_APPLE_KEY / EXPO_PUBLIC_RC_GOOGLE_KEY.`
+              );
+            }
+            this.Purchases = null;
+          } else {
+            try {
+              const purchasesModule = require('react-native-purchases');
+              const Purchases = purchasesModule?.default || purchasesModule;
+              const LOG_LEVEL = purchasesModule?.LOG_LEVEL;
+
+              if (!Purchases || typeof Purchases.configure !== 'function') {
+                if (isDevEnvironment()) {
+                  console.warn('[RevenueCat] Native module unavailable (e.g. Expo Go).');
+                }
+                this.Purchases = null;
+              } else {
+                if (LOG_LEVEL && typeof Purchases.setLogLevel === 'function') {
+                  Purchases.setLogLevel(isDevEnvironment() ? LOG_LEVEL.DEBUG : LOG_LEVEL.WARN);
+                }
+
+                Purchases.configure({ apiKey });
+                this.Purchases = Purchases;
+
+                if (
+                  !this._customerInfoListenerAttached &&
+                  typeof this.Purchases.addCustomerInfoUpdateListener === 'function'
+                ) {
+                  this.Purchases.addCustomerInfoUpdateListener((info) => {
+                    this.handleCustomerInfo(info);
+                  });
+                  this._customerInfoListenerAttached = true;
+                }
+
+                await this.checkSubscriptionStatus();
+              }
+            } catch (error) {
+              if (isDevEnvironment()) {
+                console.warn(
+                  '[RevenueCat] Initialization failed (likely running without native binary):',
+                  error?.message || error
+                );
+              }
+              this.Purchases = null;
+            }
+          }
         }
 
-        if (LOG_LEVEL && typeof Purchases.setLogLevel === 'function') {
-          Purchases.setLogLevel(IS_DEV ? LOG_LEVEL.DEBUG : LOG_LEVEL.WARN);
-        }
-
-        Purchases.configure({ apiKey });
-        this.Purchases = Purchases;
-
-        if (
-          !this._customerInfoListenerAttached &&
-          typeof this.Purchases.addCustomerInfoUpdateListener === 'function'
-        ) {
-          this.Purchases.addCustomerInfoUpdateListener((info) => {
-            this.handleCustomerInfo(info);
-          });
-          this._customerInfoListenerAttached = true;
-        }
-
-        await this.checkSubscriptionStatus();
-        this.isInitialized = true;
-      } catch (error) {
-        if (IS_DEV) {
-          console.warn(
-            '[RevenueCat] Initialization failed (likely running without native binary):',
-            error?.message || error
-          );
-        }
-        this.Purchases = null;
+        await this._loadDevProOverride();
         this.isInitialized = true;
       } finally {
         this._configurePromise = null;
@@ -127,36 +181,36 @@ class RevenueCatService {
 
   async checkSubscriptionStatus() {
     if (!this.Purchases) {
-      return this.isPremium;
+      return this.isUserPremium;
     }
 
     try {
       const customerInfo = await this.Purchases.getCustomerInfo();
       return this.handleCustomerInfo(customerInfo);
     } catch (error) {
-      if (IS_DEV) {
+      if (isDevEnvironment()) {
         console.warn('[RevenueCat] Failed to fetch customer info:', error?.message || error);
       }
-      return this.isPremium;
+      return this.isUserPremium;
     }
   }
 
   handleCustomerInfo(customerInfo) {
     this.customerInfo = customerInfo || null;
-    const previousPremium = this.isPremium;
+    const previousEffective = this.isUserPremium;
     const nextPremium = Boolean(customerInfo?.entitlements?.active?.[ENTITLEMENT_ID]);
     this.isPremium = nextPremium;
 
-    if (previousPremium !== nextPremium) {
+    if (previousEffective !== this.isUserPremium) {
       this._notifyListeners();
     }
 
-    return this.isPremium;
+    return this.isUserPremium;
   }
 
   async getOfferings() {
     if (!this.Purchases) {
-      return IS_DEV ? this.getDevMockOfferings() : [];
+      return isDevEnvironment() ? this.getDevMockOfferings() : [];
     }
 
     try {
@@ -167,7 +221,7 @@ class RevenueCatService {
       }
       return [];
     } catch (error) {
-      if (IS_DEV) {
+      if (isDevEnvironment()) {
         console.warn('[RevenueCat] Failed to fetch offerings:', error?.message || error);
       }
       return [];
@@ -258,7 +312,7 @@ class RevenueCatService {
         error: 'No se pudo completar la suscripción. Intenta nuevamente.',
       };
     } catch (error) {
-      if (IS_DEV) {
+      if (isDevEnvironment()) {
         console.warn('[RevenueCat] presentPaywall error:', error?.message || error);
       }
       return {
@@ -304,7 +358,7 @@ class RevenueCatService {
       await this.checkSubscriptionStatus();
       return { success: true };
     } catch (error) {
-      if (IS_DEV) {
+      if (isDevEnvironment()) {
         console.warn('[RevenueCat] presentCustomerCenter error:', error?.message || error);
       }
       return {
@@ -348,7 +402,7 @@ class RevenueCatService {
         return { success: false, cancelled: true };
       }
 
-      if (IS_DEV) {
+      if (isDevEnvironment()) {
         console.warn('[RevenueCat] purchasePackage error:', error?.message || error);
       }
 
@@ -363,7 +417,7 @@ class RevenueCatService {
     if (!this.Purchases) {
       return {
         success: false,
-        isPremium: false,
+        isPremium: this.isUserPremium,
         error:
           'La restauración de compras solo está disponible en la app instalada desde App Store o Google Play.',
       };
@@ -377,19 +431,23 @@ class RevenueCatService {
         isPremium: isNowPremium,
       };
     } catch (error) {
-      if (IS_DEV) {
+      if (isDevEnvironment()) {
         console.warn('[RevenueCat] restorePurchases error:', error?.message || error);
       }
       return {
         success: false,
-        isPremium: this.isPremium,
+        isPremium: this.isUserPremium,
         error: error?.message || 'No se pudieron restaurar tus compras. Intenta nuevamente.',
       };
     }
   }
 
   get isUserPremium() {
-    return this.isPremium;
+    return Boolean(this.isPremium || (isDevEnvironment() && this.devProOverride));
+  }
+
+  get isDevProOverride() {
+    return Boolean(isDevEnvironment() && this.devProOverride);
   }
 
   get currentEntitlement() {

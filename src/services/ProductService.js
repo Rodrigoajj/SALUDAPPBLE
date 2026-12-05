@@ -12,12 +12,42 @@ const MAX_CACHE_PRODUCTS = 80;
 const MAX_HISTORY_ITEMS = 50;
 const MAX_FAVORITE_ITEMS = 100;
 const MAX_RECENT_SEARCHES = 10;
+const SEARCH_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+const MAX_SEARCH_CACHE_ENTRIES = 60;
 
 function createNetworkError(message = 'Sin conexión a internet. Revisa tu red e inténtalo nuevamente.') {
   const err = new Error(message);
   err.code = 'NETWORK_ERROR';
   err.isNetworkError = true;
   return err;
+}
+
+function normalizeSearchText(value) {
+  if (!value || typeof value !== 'string') return '';
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’`]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenizeSearchQuery(normalizedQuery) {
+  if (!normalizedQuery) return [];
+  const parts = normalizedQuery.split(' ').filter(Boolean);
+  const meaningful = parts.filter((token) => token.length >= 2);
+  return meaningful.length > 0 ? meaningful : parts;
+}
+
+function tokenMatchesText(text, token) {
+  if (!text || !token) return false;
+  if (token.length <= 2) {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:^|\\s)${escaped}`).test(text);
+  }
+  return text.includes(token);
 }
 
 class ProductService {
@@ -29,6 +59,36 @@ class ProductService {
     this.HISTORY_KEY = 'healthscan_history_list';
     this.FAVORITES_KEY = 'healthscan_favorites_list';
     this.RECENT_SEARCHES_KEY = 'healthscan_recent_searches';
+    this.searchCache = new Map();
+    this.remoteSearchCache = new Map();
+  }
+
+  _getTimedCache(cacheMap, key) {
+    const entry = cacheMap.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.timestamp > SEARCH_CACHE_TTL_MS) {
+      cacheMap.delete(key);
+      return null;
+    }
+    return entry.data;
+  }
+
+  _setTimedCache(cacheMap, key, data) {
+    if (cacheMap.size >= MAX_SEARCH_CACHE_ENTRIES) {
+      const oldestKey = cacheMap.keys().next().value;
+      if (oldestKey !== undefined) {
+        cacheMap.delete(oldestKey);
+      }
+    }
+    cacheMap.set(key, {
+      data,
+      timestamp: Date.now(),
+    });
+  }
+
+  clearSearchCache() {
+    this.searchCache.clear();
+    this.remoteSearchCache.clear();
   }
 
   // --- LOCAL PRODUCT CACHE (VERSIONED & BOUNDED LRU) ---
@@ -102,6 +162,7 @@ class ProductService {
     const products = await this.readProductCache();
     products[key] = productToSave;
     await this.writeProductCache(products);
+    this.searchCache.clear();
   }
 
   needsUpdate(product) {
@@ -277,7 +338,7 @@ class ProductService {
     return null;
   }
 
-  // --- NAME SEARCH (OFF + OBF + VERIFIED IN PARALLEL) ---
+  // --- NAME SEARCH (OFF + OBF + LOCAL CACHE + VERIFIED IN PARALLEL) ---
 
   matchesCategoryFilter(product, filter) {
     if (!filter || filter === 'all') return true;
@@ -294,9 +355,11 @@ class ProductService {
     if (typeof VerifiedService.searchVerified === 'function') {
       matches = VerifiedService.searchVerified(query) || [];
     } else if (typeof VerifiedService.getAllVerified === 'function') {
-      const q = query.toLowerCase();
+      const q = normalizeSearchText(query);
       matches = (VerifiedService.getAllVerified() || []).filter((item) => {
-        const haystack = `${item.name || ''} ${item.brand || ''} ${(item.tags || []).join(' ')} ${item.subCategory || ''}`.toLowerCase();
+        const haystack = normalizeSearchText(
+          `${item.name || ''} ${item.brand || ''} ${(item.tags || []).join(' ')} ${item.subCategory || ''}`
+        );
         return haystack.includes(q);
       });
     }
@@ -312,65 +375,214 @@ class ProductService {
       .filter(Boolean);
   }
 
+  async getLocalSearchMatches(query, filter = 'all') {
+    const cleanQuery = String(query || '').trim();
+    const normQuery = normalizeSearchText(cleanQuery);
+    if (!normQuery) return [];
+
+    const queryTokens = tokenizeSearchQuery(normQuery);
+    const isBarcodeQuery = cleanQuery.length >= 4 && /^\d+$/.test(cleanQuery);
+
+    const cachedMap = await this.readProductCache();
+    const entries = Object.values(cachedMap);
+    if (entries.length === 0) return [];
+
+    const matches = [];
+    for (const rawProduct of entries) {
+      if (!rawProduct || typeof rawProduct !== 'object') continue;
+      if (!this.matchesCategoryFilter(rawProduct, filter)) continue;
+
+      const barcodeStr = String(rawProduct.barcode || rawProduct.id || '').trim();
+      const haystack = normalizeSearchText(
+        `${rawProduct.name || ''} ${rawProduct.brand && rawProduct.brand !== 'Marca desconocida' ? rawProduct.brand : ''} ${rawProduct.subCategory || ''} ${(rawProduct.tags || []).join(' ')}`
+      );
+
+      const barcodeHit = isBarcodeQuery && barcodeStr.includes(cleanQuery);
+      const textHit =
+        queryTokens.length === 0
+          ? haystack.includes(normQuery)
+          : queryTokens.every((token) => tokenMatchesText(haystack, token));
+
+      if (!barcodeHit && !textHit) continue;
+
+      const normalized = normalizeProduct(rawProduct);
+      if (normalized) {
+        matches.push(normalized);
+      }
+    }
+
+    return matches;
+  }
+
+  _isZeroOverlapObfNoise(product, normQuery, queryTokens) {
+    if (!product || product.source !== 'OpenBeautyFacts') return false;
+    if (queryTokens.length === 0) return false;
+
+    const barcodeStr = String(product.barcode || product.id || '').trim();
+    if (normQuery && /^\d{4,}$/.test(normQuery) && barcodeStr.includes(normQuery)) {
+      return false;
+    }
+
+    const nameAndBrand = normalizeSearchText(
+      `${product.name || ''} ${product.brand && product.brand !== 'Marca desconocida' ? product.brand : ''}`
+    );
+    if (queryTokens.some((token) => tokenMatchesText(nameAndBrand, token))) {
+      return false;
+    }
+
+    const tagText = normalizeSearchText(
+      `${product.subCategory || ''} ${product._searchTags || ''} ${(product.tags || []).join(' ')}`
+    );
+    if (queryTokens.some((token) => tokenMatchesText(tagText, token))) {
+      return false;
+    }
+
+    return true;
+  }
+
+  _scoreSearchResult(product, normQuery, queryTokens) {
+    const normName = normalizeSearchText(product?.name || '');
+    const normBrand = normalizeSearchText(
+      product?.brand && product.brand !== 'Marca desconocida' ? product.brand : ''
+    );
+    const combined = `${normName} ${normBrand}`.trim();
+
+    let score = 0;
+
+    // 1. Exact name match (+100) or prefix match (+60)
+    if (normQuery && normName === normQuery) {
+      score += 100;
+    } else if (normQuery && normName.startsWith(normQuery)) {
+      score += 60;
+    }
+
+    // 2. Token matches in name + brand (+15 per token, +45 bonus when all tokens match)
+    let matchedTokens = 0;
+    for (const token of queryTokens) {
+      if (tokenMatchesText(combined, token)) {
+        matchedTokens++;
+      }
+    }
+
+    if (queryTokens.length > 0) {
+      score += matchedTokens * 15;
+      if (matchedTokens === queryTokens.length) {
+        score += 45;
+      }
+    }
+
+    // 3. Verified boost (+20)
+    const isVerified =
+      String(product?.id || '').startsWith('verified_') ||
+      product?.source === 'SaludAppble Verified';
+    if (isVerified) {
+      score += 20;
+    }
+
+    // 4. Photo present (+6)
+    if (product?.image_url) {
+      score += 6;
+    }
+
+    // 5. OFF _searchScore (capped +15)
+    const rawSearchScore =
+      typeof product?._searchScore === 'number' && Number.isFinite(product._searchScore)
+        ? product._searchScore
+        : 0;
+    if (rawSearchScore > 0) {
+      score += Math.min(15, rawSearchScore);
+    }
+
+    return { score, matchedTokens, isVerified };
+  }
+
+  async _fetchRemoteSource(sourceName, api, cleanQuery, normQuery) {
+    const cacheKey = `${sourceName}::${normQuery || cleanQuery.toLowerCase()}`;
+    const cached = this._getTimedCache(this.remoteSearchCache, cacheKey);
+    if (cached !== null) {
+      return cached;
+    }
+
+    await RateLimitService.checkRateLimit(sourceName);
+    const results = await api.searchProducts(cleanQuery);
+    const safeList = Array.isArray(results) ? results : [];
+    this._setTimedCache(this.remoteSearchCache, cacheKey, safeList);
+    return safeList;
+  }
+
   async searchByName(query, categoryFilter = 'all') {
     const cleanQuery = String(query || '').trim();
     if (!cleanQuery) return [];
 
     const filter = String(categoryFilter || 'all').trim().toLowerCase();
+    const normQuery = normalizeSearchText(cleanQuery);
+    const queryTokens = tokenizeSearchQuery(normQuery);
+
+    const searchCacheKey = `${filter}::${normQuery || cleanQuery.toLowerCase()}`;
+    const cachedSearch = this._getTimedCache(this.searchCache, searchCacheKey);
+    if (cachedSearch !== null) {
+      return cachedSearch.slice();
+    }
+
     const shouldQueryOFF =
       filter === 'all' || filter === 'alimento' || filter === 'bebida' || filter === 'suplemento';
     const shouldQueryOBF =
       filter === 'all' || filter === 'higiene' || filter === 'cosmetico';
 
     const verifiedMatches = this.getVerifiedSearchMatches(cleanQuery, filter);
+    const localPromise = this.getLocalSearchMatches(cleanQuery, filter);
 
-    const tasks = [];
+    const remoteTasks = [];
 
     if (shouldQueryOFF) {
-      tasks.push(
-        (async () => {
-          await RateLimitService.checkRateLimit('OpenFoodFacts');
-          return OpenFoodFactsAPI.searchProducts(cleanQuery);
-        })()
-      );
+      remoteTasks.push({
+        source: 'OpenFoodFacts',
+        promise: this._fetchRemoteSource('OpenFoodFacts', OpenFoodFactsAPI, cleanQuery, normQuery),
+      });
     }
 
     if (shouldQueryOBF) {
-      tasks.push(
-        (async () => {
-          await RateLimitService.checkRateLimit('OpenBeautyFacts');
-          return OpenBeautyFactsAPI.searchProducts(cleanQuery);
-        })()
-      );
+      remoteTasks.push({
+        source: 'OpenBeautyFacts',
+        promise: this._fetchRemoteSource('OpenBeautyFacts', OpenBeautyFactsAPI, cleanQuery, normQuery),
+      });
     }
 
-    const settled = await Promise.allSettled(tasks);
-    let remoteNetworkErrors = 0;
-    let remoteLists = [];
+    const [localMatches, settledRemote] = await Promise.all([
+      localPromise,
+      Promise.allSettled(remoteTasks.map((t) => t.promise)),
+    ]);
 
-    for (const outcome of settled) {
+    let offResults = [];
+    let obfResults = [];
+    let offNetworkError = false;
+    let obfNetworkError = false;
+    let remoteNetworkErrors = 0;
+
+    settledRemote.forEach((outcome, index) => {
+      const source = remoteTasks[index].source;
       if (outcome.status === 'fulfilled' && Array.isArray(outcome.value)) {
-        remoteLists.push(outcome.value);
+        if (source === 'OpenFoodFacts') {
+          offResults = outcome.value;
+        } else if (source === 'OpenBeautyFacts') {
+          obfResults = outcome.value;
+        }
       } else if (outcome.status === 'rejected') {
         const err = outcome.reason;
         if (err?.isNetworkError || err?.code === 'NETWORK_ERROR') {
           remoteNetworkErrors++;
+          if (source === 'OpenFoodFacts') offNetworkError = true;
+          if (source === 'OpenBeautyFacts') obfNetworkError = true;
         }
       }
-    }
+    });
 
-    // Interleave OFF & OBF results when searching 'all' so hygiene/cosmetic items surface cleanly
-    const combinedRemote = [];
-    if (remoteLists.length > 1) {
-      const maxLen = Math.max(...remoteLists.map((list) => list.length));
-      for (let i = 0; i < maxLen; i++) {
-        for (const list of remoteLists) {
-          if (i < list.length) combinedRemote.push(list[i]);
-        }
-      }
-    } else if (remoteLists.length === 1) {
-      combinedRemote.push(...remoteLists[0]);
-    }
+    // Drop completely zero-overlap OBF noise consistently (preserving the 'all' superset invariant)
+    const cleanedObf = obfResults.filter(
+      (item) => !this._isZeroOverlapObfNoise(item, normQuery, queryTokens)
+    );
+
+    const combinedRemote = [...offResults, ...cleanedObf];
 
     // Apply category filter to remote hits (for 'suplemento', prefer strict matches if available)
     let filteredRemote = combinedRemote;
@@ -381,29 +593,81 @@ class ProductService {
       filteredRemote = strictSupplements.length > 0 ? strictSupplements : combinedRemote;
     }
 
-    // Merge verified matches first, then deduplicate by id and barcode
-    const merged = [];
-    const seenKeys = new Set();
+    // Deduplicate across Verified, Local cache, and Remote by id and barcode
+    const deduped = [];
+    const indexByKey = new Map();
 
     const addUnique = (product) => {
       if (!product || !product.id) return;
       const idKey = String(product.id).trim();
       const barcodeKey = product.barcode ? String(product.barcode).trim() : idKey;
-      if (seenKeys.has(idKey) || seenKeys.has(barcodeKey)) return;
-      seenKeys.add(idKey);
-      seenKeys.add(barcodeKey);
-      merged.push(product);
+
+      const existingIdx = indexByKey.has(idKey)
+        ? indexByKey.get(idKey)
+        : indexByKey.has(barcodeKey)
+          ? indexByKey.get(barcodeKey)
+          : -1;
+
+      if (existingIdx !== -1) {
+        const existing = deduped[existingIdx];
+        // Preserve highest _searchScore and fallback image if missing on cached/local entry
+        const existingScore = typeof existing._searchScore === 'number' ? existing._searchScore : 0;
+        const incomingScore = typeof product._searchScore === 'number' ? product._searchScore : 0;
+        if (incomingScore > existingScore || (!existing.image_url && product.image_url)) {
+          deduped[existingIdx] = {
+            ...existing,
+            image_url: existing.image_url || product.image_url || null,
+            _searchScore: Math.max(existingScore, incomingScore),
+          };
+        }
+        return;
+      }
+
+      const nextIdx = deduped.length;
+      deduped.push(product);
+      indexByKey.set(idKey, nextIdx);
+      indexByKey.set(barcodeKey, nextIdx);
     };
 
     verifiedMatches.forEach(addUnique);
+    localMatches.forEach(addUnique);
     filteredRemote.forEach(addUnique);
 
-    // If all remote calls failed with a network error and we have nothing local to show, surface NETWORK_ERROR
-    if (merged.length === 0 && tasks.length > 0 && remoteNetworkErrors === tasks.length) {
+    // Surface NETWORK_ERROR cleanly when no results were found and at least one remote source failed
+    // (including 'all' when OFF threw NETWORK_ERROR while OBF returned [])
+    if (deduped.length === 0 && remoteTasks.length > 0 && (remoteNetworkErrors > 0 || offNetworkError || obfNetworkError)) {
       throw createNetworkError();
     }
 
-    return merged;
+    // Smart relevance sorting
+    const scored = deduped.map((product) => {
+      const meta = this._scoreSearchResult(product, normQuery, queryTokens);
+      return { product, ...meta };
+    });
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.isVerified !== b.isVerified) return a.isVerified ? -1 : 1;
+      const brandA = a.product.brand && a.product.brand !== 'Marca desconocida' ? 1 : 0;
+      const brandB = b.product.brand && b.product.brand !== 'Marca desconocida' ? 1 : 0;
+      if (brandB !== brandA) return brandB - brandA;
+      const detailsA = this.hasUsefulDetails(a.product) ? 1 : 0;
+      const detailsB = this.hasUsefulDetails(b.product) ? 1 : 0;
+      if (detailsB !== detailsA) return detailsB - detailsA;
+      const photoA = a.product.image_url ? 1 : 0;
+      const photoB = b.product.image_url ? 1 : 0;
+      if (photoB !== photoA) return photoB - photoA;
+      return String(a.product.name || '').length - String(b.product.name || '').length;
+    });
+
+    const ranked = scored.map((entry) => entry.product);
+
+    // Cache only clean (non-errored) search results so retries recover automatically after transient failures
+    if (remoteNetworkErrors === 0) {
+      this._setTimedCache(this.searchCache, searchCacheKey, ranked);
+    }
+
+    return ranked.slice();
   }
 
   // --- SUMMARY BUILDER FOR HISTORY & FAVORITES ---
