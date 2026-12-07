@@ -15,6 +15,7 @@ import { Feather } from '@expo/vector-icons';
 import { colors, spacing, radii, shadows, typography } from '../styles/theme';
 import { useApp } from '../context/AppContext';
 import { PROFILE_OPTIONS } from '../services/ProfileService';
+import RevenueCatService from '../services/RevenueCatService';
 import { useResponsive, PressableScale } from '../utils/responsive';
 
 const SHORT_PROFILE_LABELS = {
@@ -53,6 +54,7 @@ const SettingsScreen = ({ navigation }) => {
   const [actionLoading, setActionLoading] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [devToggleBusy, setDevToggleBusy] = useState(false);
+  const isStoreConfigured = Boolean(RevenueCatService.isStoreConfigured);
 
   const appVersion = Constants.expoConfig?.version || '1.0.0';
   const buildNumber =
@@ -86,14 +88,14 @@ const SettingsScreen = ({ navigation }) => {
       if (result?.success) {
         showFeedback(
           'SaludAppble Pro activo',
-          'Ya tienes acceso completo al análisis avanzado.'
+          'Tu suscripción SaludAppble Pro está activa en esta cuenta.'
         );
       } else if (result?.cancelled) {
         // User dismissed paywall cleanly
       } else if (result?.unavailable) {
         showFeedback(
           'No disponible aquí',
-          'Disponible en la app instalada desde App Store o Google Play.'
+          'El escaneo, análisis local de ingredientes y alternativas ya están incluidos gratis. Las suscripciones Pro solo se gestionan desde la app instalada en App Store o Google Play.'
         );
       } else if (result?.error) {
         showFeedback('No se pudo abrir', result.error);
@@ -262,8 +264,10 @@ const SettingsScreen = ({ navigation }) => {
               </View>
               <Text style={[styles.subSubtitle, isPremium && styles.subSubtitlePremium]}>
                 {isPremium
-                  ? 'Análisis IA y alternativas limpias desbloqueados.'
-                  : 'Desbloquea análisis IA y alternativas más limpias.'}
+                  ? 'Plan Pro activo: acceso prioritario a funciones avanzadas en la nube cuando estén disponibles y apoyo continuo al proyecto.'
+                  : isStoreConfigured
+                    ? 'Escaneo, análisis local de ingredientes y alternativas son gratis. Pro suma funciones avanzadas en la nube y apoya el proyecto.'
+                    : 'Escaneo, análisis local de ingredientes, perfil de salud y alternativas ya están disponibles sin costo en tu dispositivo.'}
               </Text>
             </View>
           </View>
@@ -296,7 +300,11 @@ const SettingsScreen = ({ navigation }) => {
                     isPremium && styles.subPrimaryBtnTextPremium,
                   ]}
                 >
-                  {isPremium ? 'Gestionar Suscripción' : 'Mejorar a Pro'}
+                  {isPremium
+                    ? 'Gestionar Suscripción'
+                    : isStoreConfigured
+                      ? 'Mejorar a Pro'
+                      : 'Ver SaludAppble Pro'}
                 </Text>
               </>
             )}
@@ -374,7 +382,7 @@ const SettingsScreen = ({ navigation }) => {
                 </View>
               </View>
               <Text style={styles.devProSubtitle} numberOfLines={1}>
-                Análisis IA activo en modo desarrollo
+                Simular estado Pro en modo desarrollo
               </Text>
             </View>
             <Switch

@@ -21,7 +21,7 @@
       "bundleIdentifier": "com.saludappble.app",
       "buildNumber": "1",
       "infoPlist": {
-        "NSCameraUsageDescription": "SaludAppble necesita acceso a tu cámara para escanear códigos de barras y realizar diagnósticos de productos.",
+        "NSCameraUsageDescription": "SaludAppble necesita acceso a tu cámara para escanear códigos de barras y analizar ingredientes de productos.",
         "ITSAppUsesNonExemptEncryption": false
       }
     },

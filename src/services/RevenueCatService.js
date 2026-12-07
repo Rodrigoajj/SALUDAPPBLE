@@ -27,9 +27,35 @@ class RevenueCatService {
   }
 
   _getApiKeyForPlatform() {
-    if (Platform.OS === 'ios') return API_KEYS.apple;
-    if (Platform.OS === 'android') return API_KEYS.google;
+    if (Platform.OS === 'ios') {
+      return (process.env.EXPO_PUBLIC_RC_APPLE_KEY || API_KEYS.apple || '').trim();
+    }
+    if (Platform.OS === 'android') {
+      return (process.env.EXPO_PUBLIC_RC_GOOGLE_KEY || API_KEYS.google || '').trim();
+    }
     return '';
+  }
+
+  _hasActiveProEntitlement(customerInfo) {
+    const activeEntitlements = customerInfo?.entitlements?.active;
+    if (!activeEntitlements || typeof activeEntitlements !== 'object') {
+      return false;
+    }
+
+    // Exact canonical match first
+    const exactMatch = activeEntitlements[ENTITLEMENT_ID];
+    if (exactMatch && exactMatch.isActive !== false) {
+      return true;
+    }
+
+    // Case-insensitive fallback (handles 'SaludAppble Pro' vs 'Saludappble Pro')
+    const normalizedTarget = ENTITLEMENT_ID.trim().toLowerCase();
+    return Object.entries(activeEntitlements).some(
+      ([key, entitlement]) =>
+        Boolean(entitlement) &&
+        entitlement.isActive !== false &&
+        String(key).trim().toLowerCase() === normalizedTarget
+    );
   }
 
   _notifyListeners() {
@@ -198,7 +224,7 @@ class RevenueCatService {
   handleCustomerInfo(customerInfo) {
     this.customerInfo = customerInfo || null;
     const previousEffective = this.isUserPremium;
-    const nextPremium = Boolean(customerInfo?.entitlements?.active?.[ENTITLEMENT_ID]);
+    const nextPremium = this._hasActiveProEntitlement(customerInfo);
     this.isPremium = nextPremium;
 
     if (previousEffective !== this.isUserPremium) {
@@ -452,6 +478,14 @@ class RevenueCatService {
 
   get currentEntitlement() {
     return ENTITLEMENT_ID;
+  }
+
+  get isStoreConfigured() {
+    return Boolean(this._getApiKeyForPlatform());
+  }
+
+  get hasConfiguredApiKey() {
+    return this.isStoreConfigured;
   }
 
   get isConfigured() {

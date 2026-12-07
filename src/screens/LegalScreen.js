@@ -77,8 +77,8 @@ const LegalScreen = ({ route }) => {
       </View>
 
       {renderSection(
-        '1. Enfoque local primero (Local-First)',
-        'SaludAppble almacena tu historial de escaneos, productos favoritos, búsquedas recientes y preferencias del Perfil de Salud exclusivamente de forma local en tu dispositivo mediante almacenamiento interno (AsyncStorage). No requerimos registro de cuenta ni vendemos, alquilamos o perfilamos comercialmente tus datos personales.'
+        '1. Enfoque local primero (Local-First) y Ley 21.719',
+        'En línea con los principios de minimización y privacidad desde el diseño de la Ley N.º 21.719 sobre Protección de Datos Personales en Chile, SaludAppble almacena tus preferencias sensibles del Perfil de Salud, historial de escaneos, despensa, productos favoritos y búsquedas recientes exclusivamente de forma local en tu dispositivo mediante almacenamiento interno (AsyncStorage). No requerimos registro de cuenta ni vendemos, alquilamos, cedemos o compartimos tus datos con aseguradoras (ISAPRE/FONASA), laboratorios ni terceros para fines comerciales o de perfilamiento.'
       )}
 
       {renderSection(
@@ -93,12 +93,12 @@ const LegalScreen = ({ route }) => {
 
       {renderSection(
         '4. Consultas a APIs públicas de terceros',
-        'Cuando escaneas un código de barras o realizas una búsqueda por nombre, la aplicación envía únicamente el código o texto buscado a fuentes públicas abiertas —Open Food Facts, Open Beauty Facts, OpenFDA/DailyMed y Wikipedia— con el solo fin de recuperar información pública de productos e ingredientes.'
+        'Cuando escaneas un código de barras o realizas una búsqueda por nombre, la aplicación envía únicamente el código o texto consultado a fuentes públicas abiertas —Open Food Facts, Open Beauty Facts, OpenFDA/DailyMed (aplicable únicamente a códigos OTC de Estados Unidos) y Wikipedia— con el solo fin de recuperar información pública de productos e ingredientes. Tus preferencias del Perfil de Salud se evalúan localmente en tu dispositivo y no se envían a estas fuentes públicas.'
       )}
 
       {renderSection(
-        '5. Control y eliminación de datos',
-        'Puedes eliminar tu historial completo o elementos individuales desde la pestaña Historial, limpiar búsquedas recientes desde Buscar y modificar tu Perfil de Salud en Ajustes. Al desinstalar SaludAppble, todos los datos almacenados localmente en el dispositivo se eliminan de forma permanente.'
+        '5. Control, derechos ARCO y eliminación de datos',
+        'En concordancia con la Ley N.º 21.719, mantienes control directo sobre tu información en el dispositivo: puedes eliminar tu historial completo o elementos individuales desde la pestaña Historial, limpiar búsquedas recientes desde Buscar y modificar o desactivar tu Perfil de Salud en Ajustes en cualquier momento. Al desinstalar SaludAppble, todos los datos almacenados localmente en el dispositivo se eliminan de forma permanente.'
       )}
 
       <View style={styles.linkCard}>
@@ -188,23 +188,23 @@ const LegalScreen = ({ route }) => {
           SaludAppble no proporciona asesoramiento médico
         </Text>
         <Text style={styles.warningCalloutBody}>
-          Toda la información mostrada —incluyendo puntuaciones, sellos nutricionales, alertas de tu Perfil de Salud y análisis de ingredientes— es estrictamente informativa y educativa. No constituye diagnóstico, prescripción ni reemplaza la orientación de un médico, nutricionista, dermatólogo o químico farmacéutico.
+          Toda la información mostrada —incluyendo puntuaciones, sellos nutricionales estimados, alertas de tu Perfil de Salud y análisis de ingredientes— es estrictamente informativa y orientativa. No constituye diagnóstico médico, prescripción ni reemplaza la orientación de un médico, nutricionista, dermatólogo o químico farmacéutico.
         </Text>
       </View>
 
       {renderSection(
-        '1. Fuentes públicas de datos',
-        '• Open Food Facts: catálogo abierto y colaborativo de alimentos, tablas nutricionales, aditivos y alérgenos.\n• Open Beauty Facts: base abierta de cosméticos y cuidado personal con listados INCI.\n• OpenFDA y DailyMed (NLM/NIH): fichas públicas de medicamentos de venta libre (OTC), principios activos y advertencias.\n• Wikipedia: resúmenes enciclopédicos de contexto general para ingredientes.'
+        '1. Fuentes públicas de datos y alcance territorial',
+        '• Open Food Facts: catálogo abierto y colaborativo de alimentos, tablas nutricionales, aditivos y alérgenos.\n• Open Beauty Facts: base abierta de cosméticos y cuidado personal con listados de ingredientes.\n• OpenFDA y DailyMed (NLM/NIH): aplican únicamente a códigos de barras de medicamentos de venta libre (OTC) de Estados Unidos; no cubren ni sustituyen el registro oficial del Instituto de Salud Pública de Chile (ISP) para medicamentos comercializados en Chile.\n• Wikipedia: resúmenes enciclopédicos de contexto general para ingredientes.'
       )}
 
       {renderSection(
-        '2. Límites de la evaluación automatizada',
-        'Las clasificaciones de SaludAppble se calculan mediante reglas deterministas locales (incorporando umbrales orientativos inspirados en la Ley 20.606 de Chile para alimentos) y, cuando está disponible, modelos asistidos de análisis. Las bases públicas pueden presentar omisiones y los fabricantes pueden reformular productos sin previo aviso.'
+        '2. Límites del análisis de ingredientes y sellos MINSAL',
+        'El análisis de ingredientes y los sellos nutricionales son estrictamente informativos. Se calculan localmente mediante reglas deterministas en tu dispositivo —incorporando umbrales orientativos basados en la Ley N.º 20.606 de Chile (que exime alimentos naturales sin adición de azúcares, sodio ni grasas saturadas)— y, solo cuando existe un servicio remoto configurado, mediante análisis asistido en la nube. Las bases públicas pueden presentar omisiones o datos desactualizados y los fabricantes pueden reformular productos sin previo aviso.'
       )}
 
       {renderSection(
-        '3. Alergias y condiciones de salud',
-        'Si tienes alergias alimentarias o cutáneas graves, enfermedad celíaca, diabetes, hipertensión, embarazo o sigues un tratamiento farmacológico, verifica siempre la lista oficial impresa en el envase físico del producto antes de consumirlo o aplicarlo.'
+        '3. Alergias graves, enfermedad celíaca y condiciones médicas',
+        'Si tienes alergias alimentarias o cutáneas graves, enfermedad celíaca, intolerancias severas, diabetes, hipertensión, embarazo o cualquier condición médica o tratamiento farmacológico, no te bases únicamente en la aplicación: verifica siempre la lista oficial de ingredientes, sellos y advertencias de trazas impresa en el envase físico antes de consumir o aplicar el producto, debido a posibles reformulaciones del fabricante. Para medicamentos en Chile, revisa siempre el folleto oficial autorizado por el ISP y consulta a un profesional de la salud.'
       )}
 
       <View style={styles.linkCard}>

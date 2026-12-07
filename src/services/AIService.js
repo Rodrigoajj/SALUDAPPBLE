@@ -140,7 +140,7 @@ const parseNumeric = (val) => {
  * Never conflates total `fats` with `saturatedFat`.
  */
 const extractNutritionMetrics = (product) => {
-    const info = product?.details?.nutritionalInfo;
+    const info = product?.details?.nutritionalInfo || product?.nutritionalInfo;
     if (!info || typeof info !== 'object') {
         return {
             hasData: false,
@@ -572,12 +572,438 @@ const findMatchingItems = (items, patterns, transform = (s) => s) => {
 };
 
 // =============================================================================
+// CHILEAN LEY 20.606 (MINSAL ART. 120 BIS RSA) ADDED-NUTRIENT EXEMPTION ENGINE
+// =============================================================================
+// Under Chilean Ley 20.606 (Reglamento Sanitario de los Alimentos, Art. 120 bis),
+// front-of-pack warning octagons ("ALTO EN ...") ONLY apply to packaged foods
+// and beverages to which sugars, sodium, or saturated fats have been ADDED.
+// Unprocessed / minimally processed natural foods and single-ingredient foods
+// without added sugars, sodium/salt, or fats/oils (e.g., pure nuts/almonds/walnuts,
+// plain oats, plain seeds, plain olive oil, plain water, natural fruit/vegetables,
+// plain milk) are exempt from MINSAL warning seals.
+
+const ADDED_SUGAR_PATTERNS = [
+    'azucar',
+    'azucares',
+    'sugar',
+    'sugars',
+    'sacarosa',
+    'sucrose',
+    'jarabe de maiz',
+    'high fructose corn syrup',
+    'corn syrup',
+    'jmaf',
+    'hfcs',
+    'jarabe de glucosa',
+    'glucose syrup',
+    'glucosa',
+    'glucose',
+    'jarabe de fructosa',
+    'fructose syrup',
+    'fructosa',
+    'fructose',
+    'jarabe de azucar',
+    'jarabe invertido',
+    'azucar invertido',
+    'invert sugar',
+    'jarabe',
+    'syrup',
+    'dextrosa',
+    'dextrose',
+    'maltosa',
+    'maltose',
+    'maltodextrina',
+    'maltodextrin',
+    'miel',
+    'honey',
+    'panela',
+    'chancaca',
+    'melaza',
+    'molasses',
+    'agave',
+    'jarabe de agave',
+    'jarabe de arce',
+    'maple syrup',
+    'azucar de coco',
+    'coconut sugar',
+    'jugo concentrado',
+    'concentrado de jugo',
+    'fruit juice concentrate',
+    'concentrado de fruta',
+    'azucar caramelizada',
+    'caramelized sugar',
+    'jarabe de caramelo',
+    'caramelo liquido',
+    'lactosa',
+    'lactose',
+];
+
+const ADDED_SODIUM_PATTERNS = [
+    'sal',
+    'salt',
+    'sal marina',
+    'sea salt',
+    'sal yodada',
+    'sal de mesa',
+    'sal de mar',
+    'sal rosada',
+    'sal del himalaya',
+    'cloruro de sodio',
+    'sodium chloride',
+    'sodio',
+    'sodium',
+    'bicarbonato de sodio',
+    'sodium bicarbonate',
+    'baking soda',
+    'glutamato monosodico',
+    'monosodium glutamate',
+    'msg',
+    'gms',
+    'e621',
+    'benzoato de sodio',
+    'sodium benzoate',
+    'e211',
+    'nitrito de sodio',
+    'sodium nitrite',
+    'e250',
+    'nitrato de sodio',
+    'sodium nitrate',
+    'e251',
+    'citrato de sodio',
+    'sodium citrate',
+    'e331',
+    'fosfato de sodio',
+    'fosfato disodico',
+    'fosfato trisodico',
+    'tripolifosfato de sodio',
+    'pirofosfato de sodio',
+    'sodium phosphate',
+    'e339',
+    'e450',
+    'e451',
+    'e452',
+    'caseinato de sodio',
+    'sodium caseinate',
+    'ascorbato de sodio',
+    'sodium ascorbate',
+    'eritorbato de sodio',
+    'sodium erythorbate',
+    'propionato de sodio',
+    'sodium propionate',
+    'sorbato de sodio',
+    'metabisulfito de sodio',
+    'sulfito de sodio',
+    'hidroxido de sodio',
+    'alginato de sodio',
+    'salsa de soja',
+    'salsa de soya',
+    'soy sauce',
+    'tamari',
+    'salsa inglesa',
+    'worcestershire',
+    'caldo concentrado',
+    'polvo de hornear',
+    'baking powder',
+    'levadura quimica',
+];
+
+const ADDED_FAT_PATTERNS = [
+    'aceite',
+    'aceites',
+    'oil',
+    'oils',
+    'grasa',
+    'grasas',
+    'fat',
+    'fats',
+    'manteca',
+    'manteca de cacao',
+    'cocoa butter',
+    'shortening',
+    'lard',
+    'sebo',
+    'tallow',
+    'mantequilla',
+    'butter',
+    'margarina',
+    'margarine',
+    'ghee',
+    'crema de leche',
+    'nata',
+    'heavy cream',
+    'crema vegetal',
+    'grasa lactea',
+    'grasa butirica',
+    'leche entera en polvo',
+    'leche en polvo entera',
+    'whole milk powder',
+    'crema de coco',
+    'coconut cream',
+    'parcialmente hidrogenado',
+    'partially hydrogenated',
+    'oleina de palma',
+    'palm olein',
+    'estearina',
+];
+
+const PROCESSED_SINGLE_ITEM_INDICATORS = [
+    'salado',
+    'salada',
+    'salados',
+    'saladas',
+    'con sal',
+    'salted',
+    'azucarado',
+    'azucarada',
+    'azucarados',
+    'azucaradas',
+    'confitado',
+    'confitada',
+    'caramelizado',
+    'caramelizada',
+    'endulzado',
+    'endulzada',
+    'sweetened',
+    'con azucar',
+    'glaseado',
+    'glaseada',
+    'frito',
+    'frita',
+    'fritos',
+    'fritas',
+    'fried',
+    'con aceite',
+    'sazonado',
+    'sazonada',
+    'condimentado',
+    'condimentada',
+    'rebozado',
+    'rebozada',
+];
+
+const COMPOUND_PROCESSED_INGREDIENT_PATTERNS = [
+    'sazonador',
+    'condimento',
+    'seasoning',
+    'salsa',
+    'sauce',
+    'cobertura',
+    'relleno',
+    'glaseado',
+    'chocolate con leche',
+    'chocolate blanco',
+    'galleta',
+    'embutido',
+    'tocino',
+    'jamon',
+    'salchicha',
+    'chorizo',
+    'salame',
+    'queso procesado',
+    'queso cheddar',
+    'queso en polvo',
+];
+
+const stripNegatedNutrientClaims = (norm) => {
+    if (!norm) return '';
+    return norm
+        .replace(
+            /\b(?:sin|libre de|cero|0%?|no|no added)\s+(?:azucares?|azucar|sal|sodio|aceites?|grasas?)(?:\s+(?:anadid[oa]s?|refinad[oa]s?|saturad[oa]s?|trans|vegetal(?:es)?|ni|y)\s*(?:azucares?|azucar|sal|sodio|aceites?|grasas?)?(?:\s+anadid[oa]s?)?)*\b/gi,
+            ' '
+        )
+        .replace(/\b(?:sugar|salt|sodium|oil|fat)\s*free\b/gi, ' ')
+        .replace(/\b(?:unsalted|unsweetened)\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+};
+
+const extractIngredientList = (product) => {
+    const raw = product?.details?.ingredients ?? product?.ingredients ?? [];
+    if (Array.isArray(raw)) {
+        return raw.map((item) => String(item || '').trim()).filter(Boolean);
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+        return raw
+            .split(/[,;\n\r]+/)
+            .map((item) => item.trim())
+            .filter(Boolean);
+    }
+    return [];
+};
+
+/**
+ * Evaluates Chilean Ley 20.606 (Art. 120 bis RSA) added-nutrient applicability
+ * and natural/unprocessed food exemptions for front-of-pack warning seals.
+ */
+const evaluateChileanLey20606Applicability = (product, subCategory, ingredients) => {
+    const additives = Array.isArray(product?.additives)
+        ? product.additives.map((a) => String(a || '').trim()).filter(Boolean)
+        : [];
+    const novaGroup = product?.novaGroup !== null && product?.novaGroup !== undefined
+        ? Number(product.novaGroup)
+        : null;
+
+    // Expand any unsplit comma/semicolon ingredient entries before scanning
+    const expandedIngredients = [];
+    for (const rawItem of ingredients) {
+        if (/[,;]/.test(rawItem)) {
+            rawItem
+                .split(/[,;]+/)
+                .map((part) => part.trim())
+                .filter(Boolean)
+                .forEach((part) => expandedIngredients.push(part));
+        } else {
+            expandedIngredients.push(rawItem);
+        }
+    }
+
+    let hasAddedSugar = false;
+    let hasAddedSodium = false;
+    let hasAddedSaturatedFat = false;
+    let hasCompoundProcessed = false;
+
+    for (const rawItem of expandedIngredients) {
+        const cleaned = stripNegatedNutrientClaims(normalizeText(rawItem));
+        if (!cleaned) continue;
+
+        if (matchesAnyWord(cleaned, ADDED_SUGAR_PATTERNS)) {
+            hasAddedSugar = true;
+        }
+        if (matchesAnyWord(cleaned, ADDED_SODIUM_PATTERNS)) {
+            hasAddedSodium = true;
+        }
+        // Trace essential oils used for aroma are not added saturated fats
+        const fatCheckText = cleaned
+            .replace(/\b(?:aceite esencial|essential oil)\b/gi, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (fatCheckText && matchesAnyWord(fatCheckText, ADDED_FAT_PATTERNS)) {
+            hasAddedSaturatedFat = true;
+        }
+        if (matchesAnyWord(cleaned, COMPOUND_PROCESSED_INGREDIENT_PATTERNS)) {
+            hasCompoundProcessed = true;
+        }
+    }
+
+    const hasConcerningAdditives = additives.some((a) => CONCERNING_ENUMBER_REGEX.test(normalizeText(a)));
+    for (const additive of additives) {
+        const normAdd = normalizeText(additive);
+        if (matchesAnyWord(normAdd, ADDED_SODIUM_PATTERNS)) {
+            hasAddedSodium = true;
+        }
+    }
+
+    const cleanedName = stripNegatedNutrientClaims(normalizeText(product?.name || ''));
+    const nameSuggestsProcessed = matchesAnyWord(cleanedName, PROCESSED_SINGLE_ITEM_INDICATORS);
+
+    // 1. Plain water without added sugars, sodium, fats, or additives is exempt
+    if (
+        subCategory === 'water' &&
+        !hasAddedSugar &&
+        !hasAddedSodium &&
+        !hasAddedSaturatedFat &&
+        additives.length === 0
+    ) {
+        return {
+            isExempt: true,
+            hasAddedSugar: false,
+            hasAddedSodium: false,
+            hasAddedSaturatedFat: false,
+            applyAllThresholds: false,
+        };
+    }
+
+    // 2. Single-ingredient natural / culinary food without added nutrients
+    // (e.g., pure almonds, walnuts, plain oats, plain seeds, 100% olive oil, plain fruit/veg, plain milk)
+    if (
+        expandedIngredients.length === 1 &&
+        additives.length === 0 &&
+        novaGroup !== 4
+    ) {
+        const cleanedSingle = stripNegatedNutrientClaims(normalizeText(expandedIngredients[0]));
+        const singleSuggestsProcessed =
+            matchesAnyWord(cleanedSingle, PROCESSED_SINGLE_ITEM_INDICATORS) ||
+            matchesAnyWord(cleanedSingle, COMPOUND_PROCESSED_INGREDIENT_PATTERNS);
+
+        if (!singleSuggestsProcessed && !nameSuggestsProcessed) {
+            return {
+                isExempt: true,
+                hasAddedSugar: false,
+                hasAddedSodium: false,
+                hasAddedSaturatedFat: false,
+                applyAllThresholds: false,
+            };
+        }
+    }
+
+    // 3. NOVA 1 unprocessed / minimally processed foods without added critical nutrients
+    // (covers natural nut/seed/grain mixes and NOVA 1 records even if ingredients are omitted)
+    if (
+        novaGroup === 1 &&
+        !hasAddedSugar &&
+        !hasAddedSodium &&
+        !hasAddedSaturatedFat &&
+        !hasConcerningAdditives &&
+        !hasCompoundProcessed &&
+        !nameSuggestsProcessed
+    ) {
+        return {
+            isExempt: true,
+            hasAddedSugar: false,
+            hasAddedSodium: false,
+            hasAddedSaturatedFat: false,
+            applyAllThresholds: false,
+        };
+    }
+
+    // 4. Multi-ingredient natural foods with zero added sugars, sodium/salt, fats/oils,
+    // zero additives, and no compound processed bases (even when novaGroup is absent)
+    if (
+        expandedIngredients.length > 0 &&
+        novaGroup !== 4 &&
+        additives.length === 0 &&
+        !hasAddedSugar &&
+        !hasAddedSodium &&
+        !hasAddedSaturatedFat &&
+        !hasCompoundProcessed &&
+        !nameSuggestsProcessed
+    ) {
+        return {
+            isExempt: true,
+            hasAddedSugar: false,
+            hasAddedSodium: false,
+            hasAddedSaturatedFat: false,
+            applyAllThresholds: false,
+        };
+    }
+
+    // Not exempt: evaluate thresholds conservatively if ingredient list is missing or product is ultra-processed/compound
+    const applyAllThresholds =
+        expandedIngredients.length === 0 ||
+        novaGroup === 4 ||
+        additives.length > 0 ||
+        hasCompoundProcessed;
+
+    return {
+        isExempt: false,
+        hasAddedSugar,
+        hasAddedSodium,
+        hasAddedSaturatedFat,
+        applyAllThresholds,
+    };
+};
+
+// =============================================================================
 // MAIN AI SERVICE CLASS
 // =============================================================================
 
 class AIService {
     /**
-     * Computes Chilean MINSAL Ley 20.606 warning seals for foods & beverages.
+     * Computes Chilean MINSAL Ley 20.606 warning seals for packaged foods & beverages.
+     * Per Art. 120 bis RSA, seals apply ONLY to foods/beverages with added sugars,
+     * sodium, or saturated fats; unprocessed / single-ingredient natural foods without
+     * added critical nutrients are exempt and return [].
+     *
      * Solids (per 100g): calories >= 275, sugars >= 10g, saturatedFat >= 4g, sodium >= 400mg
      * Liquids (per 100ml): calories >= 70, sugars >= 5g, saturatedFat >= 3g, sodium >= 100mg
      * @param {Object} product
@@ -593,8 +1019,14 @@ class AIService {
         const metrics = extractNutritionMetrics(product);
         if (!metrics.hasData) return [];
 
-        const ingredients = product?.details?.ingredients || [];
+        const ingredients = extractIngredientList(product);
         const subCategory = this.detectSubCategory(product?.name || '', category, ingredients);
+        const applicability = evaluateChileanLey20606Applicability(product, subCategory, ingredients);
+
+        if (applicability.isExempt) {
+            return [];
+        }
+
         const isLiquid =
             category === 'bebida' ||
             subCategory === 'soda' ||
@@ -607,16 +1039,35 @@ class AIService {
 
         const seals = [];
 
-        if (metrics.calories !== null && metrics.calories >= thresholds.calories) {
+        // Per Ley 20.606 (Art. 120 bis), CALORÍAS applies when sugars or saturated fats are added
+        if (
+            metrics.calories !== null &&
+            metrics.calories >= thresholds.calories &&
+            (applicability.applyAllThresholds ||
+                applicability.hasAddedSugar ||
+                applicability.hasAddedSaturatedFat)
+        ) {
             seals.push({ key: 'calories', label: 'ALTO EN CALORÍAS' });
         }
-        if (metrics.sugar !== null && metrics.sugar >= thresholds.sugar) {
+        if (
+            metrics.sugar !== null &&
+            metrics.sugar >= thresholds.sugar &&
+            (applicability.applyAllThresholds || applicability.hasAddedSugar)
+        ) {
             seals.push({ key: 'sugars', label: 'ALTO EN AZÚCARES' });
         }
-        if (metrics.saturatedFat !== null && metrics.saturatedFat >= thresholds.saturatedFat) {
+        if (
+            metrics.saturatedFat !== null &&
+            metrics.saturatedFat >= thresholds.saturatedFat &&
+            (applicability.applyAllThresholds || applicability.hasAddedSaturatedFat)
+        ) {
             seals.push({ key: 'saturated_fat', label: 'ALTO EN GRASAS SATURADAS' });
         }
-        if (metrics.sodiumMg !== null && metrics.sodiumMg >= thresholds.sodiumMg) {
+        if (
+            metrics.sodiumMg !== null &&
+            metrics.sodiumMg >= thresholds.sodiumMg &&
+            (applicability.applyAllThresholds || applicability.hasAddedSodium)
+        ) {
             seals.push({ key: 'sodium', label: 'ALTO EN SODIO' });
         }
 
@@ -2029,6 +2480,8 @@ class AIService {
                     : criticalIngredients,
                 seals: Array.isArray(payload.seals) ? payload.seals : localSeals,
                 personalAlerts: Array.isArray(payload.personalAlerts) ? payload.personalAlerts : localPersonalAlerts,
+                isCloudAI: true,
+                analysisEngine: 'cloud_ai',
                 analysisSource: 'cloud_ai',
                 timestamp: typeof payload.timestamp === 'string' ? payload.timestamp : new Date().toISOString(),
             };
@@ -2137,11 +2590,12 @@ class AIService {
         }
 
         if (seals.length > 0) {
+            const isLiquid = category === 'bebida' || ['soda', 'water', 'alcohol'].includes(subCategory);
             sections.push({
                 title: 'Sellos MINSAL (Ley 20.606)',
                 icon: 'alert-circle',
                 type: seals.length >= 2 ? 'bad' : 'warning',
-                content: `Según los umbrales chilenos por 100 ${category === 'bebida' ? 'ml' : 'g'}, este producto corresponde a: ${seals.map((s) => s.label).join(' · ')}.`,
+                content: `Según los umbrales chilenos por 100 ${isLiquid ? 'ml' : 'g'}, este producto corresponde a: ${seals.map((s) => s.label).join(' · ')}.`,
             });
         }
 
@@ -2238,7 +2692,7 @@ class AIService {
         }
 
         return {
-            title: `Diagnóstico: ${product.name}`,
+            title: `Evaluación informativa: ${product.name}`,
             category: subCategory,
             focus,
             strictness,
@@ -2247,7 +2701,7 @@ class AIService {
             humanExplanation,
             professionalAdvice: {
                 specialist: pro,
-                message: `Diagnóstico orientativo de SaludAppble para la categoría '${subCategory}'. Consulta con un ${pro} para una evaluación clínica personalizada.`,
+                message: `Análisis orientativo basado en reglas locales de SaludAppble para la categoría '${subCategory}'. Consulta con un ${pro} para una evaluación profesional personalizada.`,
             },
             verdict: {
                 label: verifiedData
@@ -2264,9 +2718,21 @@ class AIService {
             criticalIngredients: processedItems,
             seals,
             personalAlerts,
+            isCloudAI: false,
+            analysisEngine: 'local_rules',
             analysisSource: 'local_engine',
             timestamp: new Date().toISOString(),
         };
+    }
+
+    /**
+     * Alias for `generateLLMAnalysis` returning truthful engine metadata (`isCloudAI`, `analysisEngine`).
+     * @param {Object} product
+     * @param {Object | null} [userProfile=null]
+     * @returns {Promise<Object | null>}
+     */
+    async analyzeProductWithAI(product, userProfile = null) {
+        return this.generateLLMAnalysis(product, userProfile);
     }
 
     /**
