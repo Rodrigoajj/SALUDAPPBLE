@@ -15,6 +15,7 @@ import Icon from '@expo/vector-icons/Feather';
 import { colors, spacing, radii, shadows, typography } from '../styles/theme';
 import { useApp } from '../context/AppContext';
 import AIService from '../services/AIService';
+import RevenueCatService from '../services/RevenueCatService';
 import ProductArtwork from './ProductArtwork';
 import { useResponsive, PressableScale, SkeletonBox } from '../utils/responsive';
 
@@ -26,6 +27,76 @@ const CATEGORY_LABELS = {
   cosmetico: 'Cosmético',
   medicamento: 'Medicamento',
   general: 'Producto',
+};
+
+const SUBCATEGORY_LABELS = {
+  soda: 'Bebida gaseosa',
+  water: 'Agua',
+  beverage: 'Bebida',
+  alcohol: 'Bebida alcohólica',
+  dairy: 'Lácteo',
+  'snack-sweet': 'Snack dulce',
+  'snack-salty': 'Snack salado',
+  cereal: 'Cereales',
+  grains: 'Granos y cereales',
+  sauce: 'Salsa',
+  'processed-meat': 'Embutido',
+  'food-general': 'Alimento',
+  'hair-care': 'Cuidado capilar',
+  'oral-care': 'Higiene bucal',
+  deodorant: 'Desodorante',
+  'skincare-face': 'Cuidado facial',
+  'sun-care': 'Protección solar',
+  'body-wash': 'Higiene corporal',
+  makeup: 'Maquillaje',
+  fragrance: 'Fragancia',
+  'skincare-general': 'Cuidado personal',
+  protein: 'Proteína',
+  creatine: 'Creatina',
+  vitamin: 'Vitaminas',
+  'pre-workout': 'Pre-entreno',
+  'supplement-general': 'Suplemento',
+  medicamento: 'Medicamento',
+  general: 'Producto',
+};
+
+const FACT_LABEL_DISPLAY = {
+  'SaludAppble Verified': 'Verificado',
+  'Clean Label': 'Fórmula limpia',
+  'Aditivos Críticos': 'Aditivos críticos',
+  'Alertas de Perfil': 'Alertas de tu perfil',
+};
+
+const formatFactLabel = (rawLabel) => {
+  const key = String(rawLabel || '').trim();
+  return FACT_LABEL_DISPLAY[key] || key;
+};
+
+const formatFactValue = (rawLabel, rawValue) => {
+  const label = String(rawLabel || '').trim();
+  const value = String(rawValue || '').trim();
+  if (label === 'SaludAppble Verified' || label === 'Verificado') {
+    return value.toUpperCase() === 'SÍ' || value.toUpperCase() === 'SI' ? 'Sí' : value;
+  }
+  if (label === 'Categoría') {
+    const normalized = value.toLowerCase();
+    return SUBCATEGORY_LABELS[normalized] || CATEGORY_LABELS[normalized] || value;
+  }
+  return value;
+};
+
+const formatSourceLabel = (source) => {
+  if (!source) return 'Bases públicas';
+  if (source === 'SaludAppble Verified') return 'Catálogo verificado';
+  return source;
+};
+
+const simplifyAnalysisCopy = (text) => {
+  if (!text || typeof text !== 'string') return '';
+  return text
+    .replace(/el respaldo SaludAppble Verified/gi, 'el sello Verificado de SaludAppble')
+    .replace(/SaludAppble Verified/gi, 'Verificado')
+    .replace(/Clean Label/gi, 'Fórmula limpia');
 };
 
 const IS_DEV = typeof __DEV__ !== 'undefined' && __DEV__;
@@ -48,6 +119,9 @@ const getFactVisualMeta = (fact, isCriticalAdditives) => {
   const label = String(fact?.label || '');
   const value = String(fact?.value || '');
   const lowerVal = value.toLowerCase();
+  const isVerifiedFact = label === 'SaludAppble Verified' || label === 'Verificado';
+  const isCleanFact = label === 'Clean Label' || label === 'Fórmula limpia';
+  const isProfileAlertFact = label === 'Alertas de Perfil' || label === 'Alertas de tu perfil';
 
   if (isCriticalAdditives) {
     return {
@@ -60,8 +134,8 @@ const getFactVisualMeta = (fact, isCriticalAdditives) => {
   }
 
   if (
-    label === 'SaludAppble Verified' ||
-    (label === 'Clean Label' && lowerVal.startsWith('s')) ||
+    isVerifiedFact ||
+    (isCleanFact && lowerVal.startsWith('s')) ||
     (label === 'Sellos MINSAL' && lowerVal.includes('sin'))
   ) {
     return {
@@ -69,11 +143,11 @@ const getFactVisualMeta = (fact, isCriticalAdditives) => {
       accent: colors.status.success,
       bg: colors.status.successBg,
       border: '#86EFAC',
-      icon: label === 'Clean Label' ? 'check-circle' : 'shield',
+      icon: isCleanFact ? 'check-circle' : 'shield',
     };
   }
 
-  if (label === 'Alertas de Perfil') {
+  if (isProfileAlertFact) {
     return {
       tone: 'error',
       accent: colors.status.error,
@@ -360,6 +434,19 @@ const AIAnalysisTab = ({ product }) => {
   const primaryOffering = Array.isArray(offerings) && offerings.length > 0 ? offerings[0] : null;
   const priceLabel = primaryOffering?.product?.priceString || 'Ver planes';
 
+  const isCloudAI = Boolean(
+    analysis?.isCloudAI ||
+      analysis?.analysisEngine === 'cloud_ai' ||
+      analysis?.analysisSource === 'cloud_ai'
+  );
+  const isBillingAvailable = Boolean(
+    (typeof RevenueCatService?.isStoreConfigured === 'boolean'
+      ? RevenueCatService.isStoreConfigured
+      : Boolean(RevenueCatService?.Purchases)) &&
+      Boolean(primaryOffering)
+  );
+  const shouldGateCloudReport = isCloudAI && !isPremium;
+
   const categoryLabel = CATEGORY_LABELS[product?.category] || 'Producto';
   const criticalList = Array.isArray(analysis?.criticalIngredients)
     ? analysis.criticalIngredients
@@ -400,17 +487,30 @@ const AIAnalysisTab = ({ product }) => {
       ]}
       showsVerticalScrollIndicator={false}
     >
-      {/* Sleek Compact Header */}
+      {/* Honest Compact Header */}
       <View style={styles.headerCard}>
         <View style={styles.headerTopRow}>
           <View style={styles.headerLeft}>
             <View style={styles.iconCircle}>
-              <Icon name="cpu" size={18} color={colors.premium.accent} />
+              <Icon
+                name={isCloudAI ? 'cpu' : 'file-text'}
+                size={18}
+                color={colors.premium.accent}
+              />
             </View>
             <View style={styles.headerTitleGroup}>
               <View style={styles.headerTitleRow}>
-                <Text style={styles.headerTitle}>Análisis IA</Text>
-                {isPremium && (
+                <Text style={styles.headerTitle}>
+                  {isCloudAI ? 'Análisis IA' : 'Análisis de ingredientes'}
+                </Text>
+                {analysis && (
+                  <View style={isCloudAI ? styles.cloudTag : styles.localEngineTag}>
+                    <Text style={isCloudAI ? styles.cloudTagText : styles.localEngineTagText}>
+                      {isCloudAI ? 'IA en nube' : 'Motor local'}
+                    </Text>
+                  </View>
+                )}
+                {isPremium && isCloudAI && (
                   <View style={styles.proTag}>
                     <Text style={styles.proTagText}>PRO</Text>
                   </View>
@@ -423,7 +523,11 @@ const AIAnalysisTab = ({ product }) => {
               </View>
               <Text style={styles.headerMeta} numberOfLines={1}>
                 {analysis?.focus || categoryLabel}
-                {analysis?.analysisSource === 'cloud_ai' ? ' · Nube' : ''}
+                {analysis
+                  ? isCloudAI
+                    ? ' · Asistencia en la nube'
+                    : ' · Reglas locales en tu equipo'
+                  : ''}
               </Text>
             </View>
           </View>
@@ -436,8 +540,8 @@ const AIAnalysisTab = ({ product }) => {
         renderLoadingSkeleton()
       ) : analysis ? (
         <View style={styles.reportContent}>
-          {/* Paywall vs Unlocked Pro Report */}
-          {!isPremium ? (
+          {/* Gate ONLY real cloud-AI reports when user is not Pro; never lock local deterministic rules */}
+          {shouldGateCloudReport ? (
             <View style={styles.paywallCard}>
               <View style={styles.paywallHeader}>
                 <View style={styles.crownIcon}>
@@ -447,8 +551,8 @@ const AIAnalysisTab = ({ product }) => {
                   <Text style={styles.paywallTitle}>SaludAppble Pro</Text>
                   <Text style={styles.paywallSubtitle}>
                     {isFood
-                      ? 'Impacto metabólico y aditivos a fondo'
-                      : 'Seguridad de fórmula para tu piel'}
+                      ? 'Análisis avanzado en la nube para alimentos'
+                      : 'Análisis avanzado en la nube para tu piel'}
                   </Text>
                 </View>
               </View>
@@ -520,7 +624,9 @@ const AIAnalysisTab = ({ product }) => {
               {/* Concise Executive Summary */}
               {!!analysis.humanExplanation && (
                 <View style={styles.summaryCard}>
-                  <Text style={styles.summaryText}>{analysis.humanExplanation}</Text>
+                  <Text style={styles.summaryText}>
+                    {simplifyAnalysisCopy(analysis.humanExplanation)}
+                  </Text>
                 </View>
               )}
 
@@ -528,19 +634,22 @@ const AIAnalysisTab = ({ product }) => {
               {facts.length > 0 && (
                 <View style={styles.metricsGrid}>
                   {facts.map((fact, idx) => {
-                    const isCleanLabel = fact.label === 'Clean Label';
+                    const isCleanLabel =
+                      fact.label === 'Clean Label' || fact.label === 'Fórmula limpia';
                     const isCriticalAdditives =
-                      fact.label === 'Aditivos Críticos' &&
+                      (fact.label === 'Aditivos Críticos' || fact.label === 'Aditivos críticos') &&
                       criticalList.length > 0 &&
                       !String(fact.value || '').startsWith('0');
                     const isInteractive = isCriticalAdditives || isCleanLabel;
                     const meta = getFactVisualMeta(fact, isCriticalAdditives);
+                    const displayLabel = formatFactLabel(fact.label);
+                    const displayValue = formatFactValue(fact.label, fact.value);
 
                     const tileContent = (
                       <>
                         <View style={styles.metricTileTop}>
                           <Text style={styles.metricTileLabel} numberOfLines={1}>
-                            {fact.label}
+                            {displayLabel}
                           </Text>
                           <Icon
                             name={
@@ -561,7 +670,7 @@ const AIAnalysisTab = ({ product }) => {
                           ]}
                           numberOfLines={1}
                         >
-                          {fact.value}
+                          {displayValue}
                         </Text>
                       </>
                     );
@@ -589,7 +698,7 @@ const AIAnalysisTab = ({ product }) => {
                             }
                           }}
                           accessibilityRole="button"
-                          accessibilityLabel={`${fact.label}: ${fact.value}`}
+                          accessibilityLabel={`${displayLabel}: ${displayValue}`}
                         >
                           {tileContent}
                         </PressableScale>
@@ -630,10 +739,12 @@ const AIAnalysisTab = ({ product }) => {
                         ]}
                         numberOfLines={1}
                       >
-                        {section.title}
+                        {simplifyAnalysisCopy(section.title)}
                       </Text>
                     </View>
-                    <Text style={styles.insightText}>{section.content}</Text>
+                    <Text style={styles.insightText}>
+                      {simplifyAnalysisCopy(section.content)}
+                    </Text>
                   </View>
                 );
               })}
@@ -649,7 +760,7 @@ const AIAnalysisTab = ({ product }) => {
                       {analysis.professionalAdvice.specialist}
                     </Text>
                     <Text style={styles.specialistMsg}>
-                      {analysis.professionalAdvice.message}
+                      {simplifyAnalysisCopy(analysis.professionalAdvice.message)}
                     </Text>
                   </View>
                 </View>
@@ -686,6 +797,59 @@ const AIAnalysisTab = ({ product }) => {
             </View>
           )}
 
+          {/* Optional non-blocking Pro info card ONLY when real store billing is configured */}
+          {!isCloudAI && !isPremium && isBillingAvailable && (
+            <View style={styles.optionalProCard}>
+              <View style={styles.optionalProTop}>
+                <View style={styles.optionalProIcon}>
+                  <Icon name="award" size={16} color={colors.premium.accent} />
+                </View>
+                <View style={styles.optionalProCopy}>
+                  <Text style={styles.optionalProTitle}>SaludAppble Pro (opcional)</Text>
+                  <Text style={styles.optionalProSubtitle}>
+                    El análisis local ya está incluido gratis. Pro apoya el proyecto y desbloquea funciones en la nube cuando estén activas.
+                  </Text>
+                </View>
+              </View>
+
+              {!!paywallNotice && (
+                <Text style={styles.optionalProNotice}>{paywallNotice}</Text>
+              )}
+
+              <View style={styles.optionalProActions}>
+                <PressableScale
+                  style={[
+                    styles.optionalProBtn,
+                    (purchasing || subscriptionLoading) && styles.btnDisabled,
+                  ]}
+                  onPress={handlePurchase}
+                  disabled={purchasing || subscriptionLoading}
+                  accessibilityRole="button"
+                  accessibilityLabel="Ver planes SaludAppble Pro"
+                >
+                  {purchasing || subscriptionLoading ? (
+                    <ActivityIndicator size="small" color={colors.white} />
+                  ) : (
+                    <Text style={styles.optionalProBtnText}>
+                      Ver planes · {priceLabel}
+                    </Text>
+                  )}
+                </PressableScale>
+
+                <PressableScale
+                  onPress={handleRestore}
+                  disabled={restoring || purchasing}
+                  style={styles.optionalRestoreBtn}
+                  accessibilityRole="button"
+                >
+                  <Text style={styles.optionalRestoreText}>
+                    {restoring ? 'Verificando...' : 'Restaurar'}
+                  </Text>
+                </PressableScale>
+              </View>
+            </View>
+          )}
+
           {/* Subtle Pro Subscription Manage Link */}
           {isPremium && (
             <PressableScale
@@ -708,7 +872,7 @@ const AIAnalysisTab = ({ product }) => {
 
       {/* Minimalist Single-Line Footer */}
       <Text style={styles.footerText}>
-        Fuente: {product?.source || 'Bases públicas'} · Uso orientativo
+        Fuente: {formatSourceLabel(product?.source)} · Uso orientativo
       </Text>
 
       {/* Bottom Sheet Modal: Critical Additives Breakdown */}
@@ -728,7 +892,7 @@ const AIAnalysisTab = ({ product }) => {
             <View style={styles.sheetHeader}>
               <View style={styles.sheetTitleWrap}>
                 <Icon name="alert-triangle" size={18} color={colors.status.error} />
-                <Text style={styles.sheetTitle}>Aditivos Críticos</Text>
+                <Text style={styles.sheetTitle}>Aditivos críticos</Text>
               </View>
               <PressableScale
                 onPress={() => setCriticalModalVisible(false)}
@@ -767,7 +931,7 @@ const AIAnalysisTab = ({ product }) => {
         </View>
       </Modal>
 
-      {/* Bottom Sheet Modal: Clean Label Concise Info */}
+      {/* Bottom Sheet Modal: Fórmula limpia Concise Info */}
       <Modal
         visible={cleanLabelModalVisible}
         transparent
@@ -784,7 +948,7 @@ const AIAnalysisTab = ({ product }) => {
             <View style={styles.sheetHeader}>
               <View style={styles.sheetTitleWrap}>
                 <Icon name="check-circle" size={18} color={colors.status.success} />
-                <Text style={styles.sheetTitle}>Clean Label</Text>
+                <Text style={styles.sheetTitle}>Fórmula limpia</Text>
               </View>
               <PressableScale
                 onPress={() => setCleanLabelModalVisible(false)}
@@ -796,7 +960,7 @@ const AIAnalysisTab = ({ product }) => {
               </PressableScale>
             </View>
             <Text style={styles.cleanLabelCopy}>
-              Lista corta de ingredientes reconocibles, sin los aditivos artificiales ni conservantes críticos monitoreados por SaludAppble.
+              Lista corta de ingredientes reconocibles, sin los aditivos artificiales ni conservantes críticos que revisa SaludAppble.
             </Text>
             <PressableScale
               style={styles.sheetDoneBtn}
@@ -863,6 +1027,34 @@ const styles = StyleSheet.create({
     ...typography.bodyBold,
     fontSize: 16,
     color: colors.white,
+  },
+  localEngineTag: {
+    backgroundColor: 'rgba(167, 243, 208, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(167, 243, 208, 0.36)',
+    paddingHorizontal: 7,
+    paddingVertical: 1.5,
+    borderRadius: radii.full,
+  },
+  localEngineTagText: {
+    fontSize: 9.5,
+    fontWeight: '700',
+    color: colors.premium.textLight,
+    letterSpacing: 0.3,
+  },
+  cloudTag: {
+    backgroundColor: 'rgba(245, 158, 11, 0.2)',
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.45)',
+    paddingHorizontal: 7,
+    paddingVertical: 1.5,
+    borderRadius: radii.full,
+  },
+  cloudTagText: {
+    fontSize: 9.5,
+    fontWeight: '800',
+    color: colors.premium.accent,
+    letterSpacing: 0.3,
   },
   proTag: {
     backgroundColor: colors.premium.accent,
@@ -1242,6 +1434,75 @@ const styles = StyleSheet.create({
   paywallDot: {
     color: colors.premium.textLight,
     opacity: 0.5,
+  },
+  optionalProCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    padding: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    gap: 10,
+    ...shadows.sm,
+  },
+  optionalProTop: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  optionalProIcon: {
+    width: 34,
+    height: 34,
+    borderRadius: radii.md,
+    backgroundColor: colors.premium.accentSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  optionalProCopy: {
+    flex: 1,
+  },
+  optionalProTitle: {
+    ...typography.bodyBold,
+    fontSize: 14,
+    color: colors.text.primary,
+  },
+  optionalProSubtitle: {
+    ...typography.caption,
+    fontSize: 12.5,
+    color: colors.text.secondary,
+    marginTop: 2,
+    lineHeight: 18,
+  },
+  optionalProNotice: {
+    ...typography.micro,
+    color: colors.text.secondary,
+  },
+  optionalProActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  optionalProBtn: {
+    flex: 1,
+    backgroundColor: colors.primary,
+    borderRadius: radii.md,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  optionalProBtnText: {
+    ...typography.caption,
+    color: colors.white,
+    fontWeight: '700',
+  },
+  optionalRestoreBtn: {
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+  },
+  optionalRestoreText: {
+    ...typography.caption,
+    color: colors.text.secondary,
+    fontWeight: '600',
   },
   proManageBtn: {
     flexDirection: 'row',

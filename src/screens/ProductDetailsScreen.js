@@ -41,7 +41,7 @@ const NUTRISCORE_COLORS = {
 
 const NOVA_META = {
   1: { label: 'Sin procesar', bg: '#DCFCE7', text: '#15803D' },
-  2: { label: 'Culinario', bg: '#FEF9C3', text: '#854D0E' },
+  2: { label: 'Ingrediente culinario', bg: '#FEF9C3', text: '#854D0E' },
   3: { label: 'Procesado', bg: '#FFEDD5', text: '#C2410C' },
   4: { label: 'Ultraprocesado', bg: '#FEE2E2', text: '#B91C1C' },
 };
@@ -49,8 +49,14 @@ const NOVA_META = {
 const TABS = [
   { key: 'health', title: 'Salud', icon: 'heart' },
   { key: 'details', title: 'Detalles', icon: 'list' },
-  { key: 'analysis', title: 'IA', icon: 'cpu' },
+  { key: 'analysis', title: 'Análisis', icon: 'file-text' },
 ];
+
+const formatSourceLabel = (source) => {
+  if (!source) return 'Bases públicas';
+  if (source === 'SaludAppble Verified') return 'Catálogo verificado';
+  return source;
+};
 
 const getStatusMeta = (status) => {
   switch (status) {
@@ -231,8 +237,8 @@ const ProductDetailsScreen = ({ route, navigation }) => {
         setErrorState({
           type: 'not_found',
           message: resolvedBarcode
-            ? `Sin resultados para el código ${resolvedBarcode}.`
-            : 'Producto no encontrado.',
+            ? `El código ${resolvedBarcode} todavía no aparece en las bases públicas abiertas. Puedes buscar este producto por su nombre o marca.`
+            : 'Este producto todavía no aparece en las bases públicas abiertas. Puedes buscarlo por su nombre o marca.',
         });
         setProduct(null);
         productRef.current = null;
@@ -545,6 +551,14 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     });
   }, [navigation, product, isFav, handleToggleFavorite, handleShare]);
 
+  const handleGoToSearch = useCallback(() => {
+    try {
+      navigation.navigate('MainTabs', { screen: 'Buscar' });
+    } catch (_err) {
+      navigation.navigate('Buscar');
+    }
+  }, [navigation]);
+
   const handleGoToScanner = () => {
     try {
       navigation.navigate('MainTabs', { screen: 'Escanear' });
@@ -794,7 +808,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
           </View>
         )}
 
-        {/* Smart Swaps Section (Cambios Inteligentes) — only when score < 75 or profile alerts exist */}
+        {/* Cambios recomendados — only when score < 75 or profile alerts exist */}
         {showSwapsBlock && (
           <View style={styles.swapsSection}>
             <View style={styles.swapsSectionHeader}>
@@ -802,9 +816,9 @@ const ProductDetailsScreen = ({ route, navigation }) => {
                 <View style={styles.swapsHeaderIcon}>
                   <Icon name="repeat" size={14} color={colors.primaryDark} />
                 </View>
-                <Text style={styles.swapsSectionTitle}>Cambios Inteligentes</Text>
+                <Text style={styles.swapsSectionTitle}>Cambios recomendados</Text>
               </View>
-              <Text style={styles.swapsSectionHint}>Toca para VS</Text>
+              <Text style={styles.swapsSectionHint}>Comparar</Text>
             </View>
 
             {swapBanner && (
@@ -912,7 +926,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
                       <View style={styles.swapCardFooter}>
                         <View style={styles.swapCompareHint}>
                           <Icon name="columns" size={12} color={colors.text.secondary} />
-                          <Text style={styles.swapCompareHintText}>Comparar 1 a 1</Text>
+                          <Text style={styles.swapCompareHintText}>Comparar</Text>
                         </View>
 
                         <PressableScale
@@ -929,7 +943,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
                             isReplaced && styles.swapReplaceBtnDone,
                           ]}
                           accessibilityRole="button"
-                          accessibilityLabel={`Marcar que reemplacé por ${swapProd.name}`}
+                          accessibilityLabel={`Marcar que elegí ${swapProd.name}`}
                         >
                           <Icon
                             name={isReplaced ? 'check' : 'repeat'}
@@ -942,7 +956,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
                               isReplaced && styles.swapReplaceBtnTextDone,
                             ]}
                           >
-                            {isReplaced ? 'Reemplazado' : 'Lo reemplacé'}
+                            {isReplaced ? 'Cambio elegido' : 'Elegí este cambio'}
                           </Text>
                         </PressableScale>
                       </View>
@@ -1048,7 +1062,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
           accessibilityLabel="Ver fuentes y aviso legal"
         >
           <Text style={styles.footerText} numberOfLines={1}>
-            Fuente: {product.source || 'Bases públicas'} · Info orientativa
+            Fuente: {formatSourceLabel(product.source)} · Info orientativa
           </Text>
           <Icon name="chevron-right" size={13} color={colors.text.light} />
         </PressableScale>
@@ -1092,14 +1106,22 @@ const ProductDetailsScreen = ({ route, navigation }) => {
               {
                 backgroundColor: isNetwork
                   ? colors.status.warningBg
-                  : colors.status.errorBg,
+                  : isNotFound
+                    ? colors.primarySoft
+                    : colors.status.errorBg,
               },
             ]}
           >
             <Icon
               name={isNetwork ? 'wifi-off' : isNotFound ? 'search' : 'alert-circle'}
               size={32}
-              color={isNetwork ? colors.status.warning : colors.status.error}
+              color={
+                isNetwork
+                  ? colors.status.warning
+                  : isNotFound
+                    ? colors.primaryDark
+                    : colors.status.error
+              }
             />
           </View>
 
@@ -1107,7 +1129,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
             {isNetwork
               ? 'Sin conexión'
               : isNotFound
-                ? 'No encontrado'
+                ? 'Producto no encontrado'
                 : 'Error al cargar'}
           </Text>
 
@@ -1116,17 +1138,73 @@ const ProductDetailsScreen = ({ route, navigation }) => {
           </Text>
 
           <View style={styles.errorActions}>
-            {errorState?.type !== 'invalid' && (
-              <PressableScale style={styles.primaryActionBtn} onPress={loadProduct}>
-                <Icon name="refresh-cw" size={16} color={colors.white} />
-                <Text style={styles.primaryActionBtnText}>Reintentar</Text>
-              </PressableScale>
-            )}
+            {isNotFound ? (
+              <>
+                <PressableScale
+                  style={styles.primaryActionBtn}
+                  onPress={handleGoToSearch}
+                  accessibilityRole="button"
+                  accessibilityLabel="Buscar por nombre"
+                >
+                  <Icon name="search" size={16} color={colors.white} />
+                  <Text style={styles.primaryActionBtnText}>Buscar por nombre</Text>
+                </PressableScale>
 
-            <PressableScale style={styles.secondaryActionBtn} onPress={handleGoToScanner}>
-              <Icon name="camera" size={16} color={colors.primaryDark} />
-              <Text style={styles.secondaryActionBtnText}>Escanear</Text>
-            </PressableScale>
+                <PressableScale
+                  style={styles.secondaryActionBtn}
+                  onPress={handleGoToScanner}
+                  accessibilityRole="button"
+                  accessibilityLabel="Escanear otro producto"
+                >
+                  <Icon name="camera" size={16} color={colors.primaryDark} />
+                  <Text style={styles.secondaryActionBtnText}>Escanear otro</Text>
+                </PressableScale>
+
+                <PressableScale
+                  style={styles.tertiaryActionBtn}
+                  onPress={loadProduct}
+                  accessibilityRole="button"
+                  accessibilityLabel="Reintentar búsqueda del código"
+                >
+                  <Icon name="refresh-cw" size={15} color={colors.text.secondary} />
+                  <Text style={styles.tertiaryActionBtnText}>Reintentar</Text>
+                </PressableScale>
+              </>
+            ) : (
+              <>
+                {errorState?.type !== 'invalid' && (
+                  <PressableScale
+                    style={styles.primaryActionBtn}
+                    onPress={loadProduct}
+                    accessibilityRole="button"
+                    accessibilityLabel="Reintentar"
+                  >
+                    <Icon name="refresh-cw" size={16} color={colors.white} />
+                    <Text style={styles.primaryActionBtnText}>Reintentar</Text>
+                  </PressableScale>
+                )}
+
+                <PressableScale
+                  style={styles.secondaryActionBtn}
+                  onPress={handleGoToSearch}
+                  accessibilityRole="button"
+                  accessibilityLabel="Buscar por nombre"
+                >
+                  <Icon name="search" size={16} color={colors.primaryDark} />
+                  <Text style={styles.secondaryActionBtnText}>Buscar por nombre</Text>
+                </PressableScale>
+
+                <PressableScale
+                  style={styles.tertiaryActionBtn}
+                  onPress={handleGoToScanner}
+                  accessibilityRole="button"
+                  accessibilityLabel="Escanear otro producto"
+                >
+                  <Icon name="camera" size={15} color={colors.text.secondary} />
+                  <Text style={styles.tertiaryActionBtnText}>Escanear otro</Text>
+                </PressableScale>
+              </>
+            )}
           </View>
         </View>
       </View>
@@ -1160,9 +1238,11 @@ const ProductDetailsScreen = ({ route, navigation }) => {
     .filter(Boolean)
     .join(' · ');
 
-  const hasHeroBadges = Boolean(
-    scoreData || isVerified || nutriStyle || novaMeta || !seals.length
-  );
+  const hasHeroBadges = Boolean(scoreData || isVerified || !seals.length);
+  const secondaryReferenceParts = [
+    novaMeta ? novaMeta.label : null,
+    nutriStyle ? `Ref. europea ${nutriKey.toUpperCase()}` : null,
+  ].filter(Boolean);
   const segmentWidth =
     segmentTrackWidth > 8 ? (segmentTrackWidth - 8) / TABS.length : 0;
   const indicatorTranslateX = tabAnim.interpolate({
@@ -1172,7 +1252,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
 
   return (
     <View style={styles.container}>
-      {/* Compact De-cluttered Hero */}
+      {/* Compact De-cluttered Hero: Plain Spanish Verdict + Chilean MINSAL Octagons */}
       <View style={styles.heroSurface}>
         <View style={[containerStyle, { paddingHorizontal: horizontalPadding }]}>
           <View style={styles.heroRow}>
@@ -1255,27 +1335,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
                     </View>
                   )}
 
-                  {nutriStyle && (
-                    <View style={[styles.nutriPill, { backgroundColor: nutriStyle.bg }]}>
-                      <Text style={[styles.nutriPillLabel, { color: nutriStyle.text }]}>
-                        NUTRI
-                      </Text>
-                      <Text style={[styles.nutriPillGrade, { color: nutriStyle.text }]}>
-                        {nutriKey.toUpperCase()}
-                      </Text>
-                    </View>
-                  )}
-
-                  {novaMeta && (
-                    <View style={[styles.novaPill, { backgroundColor: novaMeta.bg }]}>
-                      <Text style={[styles.novaPillText, { color: novaMeta.text }]}>
-                        NOVA {novaNum}
-                        {!isCompact ? ` · ${novaMeta.label}` : ''}
-                      </Text>
-                    </View>
-                  )}
-
-                  {!scoreData && !isVerified && !nutriStyle && !novaMeta && (
+                  {!scoreData && !isVerified && (
                     <View style={styles.categoryPill}>
                       <Text style={styles.categoryPillText}>{categoryLabel}</Text>
                     </View>
@@ -1285,7 +1345,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
             </View>
           </View>
 
-          {/* Chilean MINSAL Ley 20.606 Crisp Black Octagons */}
+          {/* Chilean MINSAL Ley 20.606 Crisp Black Octagons (Primary Visual Hero) */}
           {seals.length > 0 && (
             <View style={styles.sealsStrip}>
               {seals.map((seal, idx) => {
@@ -1303,10 +1363,19 @@ const ProductDetailsScreen = ({ route, navigation }) => {
               })}
             </View>
           )}
+
+          {/* Subtle secondary processing & European reference metadata (never competes with MINSAL seals) */}
+          {secondaryReferenceParts.length > 0 && (
+            <View style={styles.secondaryRefRow}>
+              <Text style={styles.secondaryRefText} numberOfLines={1}>
+                {secondaryReferenceParts.join(' · ')}
+              </Text>
+            </View>
+          )}
         </View>
       </View>
 
-      {/* Compact 1-Tap Action Strip */}
+      {/* Compact 1-Tap Action Strip (Share lives cleanly in top-right header to avoid duplicates) */}
       <View style={styles.actionStripWrapper}>
         <View style={[containerStyle, { paddingHorizontal: horizontalPadding }]}>
           <View style={styles.actionStripRow}>
@@ -1380,26 +1449,7 @@ const ProductDetailsScreen = ({ route, navigation }) => {
                 ]}
                 numberOfLines={1}
               >
-                VS
-              </Text>
-            </PressableScale>
-
-            <PressableScale
-              scaleTo={0.95}
-              onPress={handleShare}
-              style={styles.actionPill}
-              accessibilityRole="button"
-              accessibilityLabel="Compartir producto"
-            >
-              <Icon name="share-2" size={14} color={colors.text.secondary} />
-              <Text
-                style={[
-                  styles.actionPillText,
-                  isCompact && styles.actionPillTextCompact,
-                ]}
-                numberOfLines={1}
-              >
-                Compartir
+                Comparar
               </Text>
             </PressableScale>
           </View>
@@ -1590,34 +1640,44 @@ const styles = StyleSheet.create({
   sealsStrip: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 6,
-    marginTop: spacing.sm + 2,
+    gap: 8,
+    marginTop: spacing.sm + 4,
   },
   minsalSealOuter: {
     backgroundColor: '#111827',
-    padding: 2,
-    borderRadius: 6,
+    padding: 2.5,
+    borderRadius: 7,
+    ...shadows.sm,
   },
   minsalSealInner: {
-    borderWidth: 1,
+    borderWidth: 1.25,
     borderColor: '#FFFFFF',
-    borderRadius: 4,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
+    borderRadius: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 3.5,
     alignItems: 'center',
     justifyContent: 'center',
   },
   minsalSealPrefix: {
     color: '#FFFFFF',
-    fontSize: 7.5,
+    fontSize: 8,
     fontWeight: '800',
     letterSpacing: 0.7,
   },
   minsalSealNutrient: {
     color: '#FFFFFF',
-    fontSize: 9.5,
+    fontSize: 10.5,
     fontWeight: '900',
-    letterSpacing: 0.3,
+    letterSpacing: 0.35,
+  },
+  secondaryRefRow: {
+    marginTop: spacing.sm,
+  },
+  secondaryRefText: {
+    ...typography.micro,
+    color: colors.text.light,
+    fontSize: 11,
+    fontWeight: '500',
   },
   segmentedWrapper: {
     backgroundColor: colors.background,
@@ -2293,6 +2353,23 @@ const styles = StyleSheet.create({
   secondaryActionBtnText: {
     ...typography.bodyBold,
     color: colors.primaryDark,
+  },
+  tertiaryActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    backgroundColor: colors.surface,
+    paddingVertical: 11,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  tertiaryActionBtnText: {
+    ...typography.caption,
+    fontWeight: '700',
+    color: colors.text.secondary,
+    fontSize: 14,
   },
 });
 

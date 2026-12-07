@@ -784,9 +784,9 @@ const HistoryScreen = ({ route, navigation }) => {
       if (movedCount > 0) {
         const countLabel = `${movedCount} ${movedCount === 1 ? 'producto sumado' : 'productos sumados'}`;
         if (delta !== 0) {
-          showFeedback(`${countLabel} · Score de Casa ${delta > 0 ? '+' : ''}${delta} pts`);
+          showFeedback(`${countLabel} · Puntaje del hogar ${delta > 0 ? '+' : ''}${delta} pts`);
         } else if (typeof nextScore === 'number') {
-          showFeedback(`${countLabel} · Score de Casa ${Math.round(nextScore)}/100`);
+          showFeedback(`${countLabel} · Puntaje del hogar ${Math.round(nextScore)}/100`);
         } else {
           showFeedback(`${countLabel} a Mi Despensa`);
         }
@@ -831,9 +831,9 @@ const HistoryScreen = ({ route, navigation }) => {
       monthlyRecap?.shareText ||
       [
         `Mi resumen de ${monthName} en SaludAppble`,
-        `Score de Casa: ${effectiveHouseScore !== null ? `${effectiveHouseScore}/100` : 'En progreso'}`,
+        `Puntaje del hogar: ${effectiveHouseScore !== null ? `${effectiveHouseScore}/100` : 'En progreso'}`,
         `Analizados: ${monthlyRecap?.analyzedCount ?? history.length} · Limpios: ${monthlyRecap?.cleanPercent ?? 0}%`,
-        `Cambios inteligentes: ${monthlyRecap?.swapsCount ?? totalSwaps} · Alertas evitadas: ${monthlyRecap?.avoidedRisksCount ?? avoidedRisksTotal}`,
+        `Cambios elegidos: ${monthlyRecap?.swapsCount ?? totalSwaps} · Alertas evitadas: ${monthlyRecap?.avoidedRisksCount ?? avoidedRisksTotal}`,
       ].join('\n');
 
     try {
@@ -961,7 +961,7 @@ const HistoryScreen = ({ route, navigation }) => {
 
     return (
       <View style={styles.pantryHeaderBlock}>
-        {/* Hero Score de Casa Card */}
+        {/* Hero Puntaje del Hogar Card */}
         <View style={styles.houseHeroCard}>
           <View style={styles.houseHeroTop}>
             <View
@@ -982,7 +982,7 @@ const HistoryScreen = ({ route, navigation }) => {
             </View>
 
             <View style={styles.houseHeroInfo}>
-              <Text style={styles.heroEyebrow}>SCORE DE CASA</Text>
+              <Text style={styles.heroEyebrow}>PUNTAJE DEL HOGAR</Text>
               <Text style={styles.heroHeadline} numberOfLines={1}>
                 {getHouseScoreHeadline(effectiveHouseScore, totalCount)}
               </Text>
@@ -1308,11 +1308,11 @@ const HistoryScreen = ({ route, navigation }) => {
 
     return (
       <View style={styles.shoppingHeaderBlock}>
-        {/* Score del Carro en Vivo */}
+        {/* Puntaje del Carro en Vivo */}
         <View style={styles.cartHeroCard}>
           <View style={styles.cartHeroTop}>
             <View style={styles.cartHeroLeft}>
-              <Text style={styles.heroEyebrow}>SCORE DEL CARRO</Text>
+              <Text style={styles.heroEyebrow}>PUNTAJE DEL CARRO</Text>
               <View style={styles.cartScoreRow}>
                 <Text style={[styles.cartScoreNumber, { color: cartMeta.color }]}>
                   {effectiveCartScore !== null ? effectiveCartScore : '—'}
@@ -1642,7 +1642,7 @@ const HistoryScreen = ({ route, navigation }) => {
       },
       {
         key: 'swaps',
-        label: 'Swaps',
+        label: 'Cambios',
         value: String(monthlyRecap?.swapsCount ?? totalSwaps),
         icon: 'repeat',
         color: colors.primaryDark,
@@ -1737,7 +1737,7 @@ const HistoryScreen = ({ route, navigation }) => {
 
               <View style={styles.challengeHeaderText}>
                 <View style={styles.challengeEyebrowRow}>
-                  <Text style={styles.heroEyebrow}>MICRO-RETO SEMANAL</Text>
+                  <Text style={styles.heroEyebrow}>RETO SEMANAL</Text>
                   {challengeDone && (
                     <View style={styles.completedBadge}>
                       <Feather name="check-circle" size={11} color={colors.status.success} />
@@ -1801,14 +1801,14 @@ const HistoryScreen = ({ route, navigation }) => {
             </View>
             <Text style={styles.impactValue}>{totalSwaps}</Text>
             <Text style={styles.impactLabel} numberOfLines={1}>
-              Cambios inteligentes
+              Cambios elegidos
             </Text>
           </View>
         </View>
 
-        {/* 4. Cambios Inteligentes (Wins) */}
+        {/* 4. Cambios Elegidos */}
         <View style={styles.progressSectionHeader}>
-          <Text style={styles.progressSectionTitle}>Cambios inteligentes</Text>
+          <Text style={styles.progressSectionTitle}>Cambios elegidos</Text>
           {normalizedSwaps.length > 0 && (
             <View style={styles.sectionCountPill}>
               <Text style={styles.sectionCountText}>{normalizedSwaps.length}</Text>
@@ -1887,9 +1887,11 @@ const HistoryScreen = ({ route, navigation }) => {
               style={styles.miniVsCta}
               onPress={() => navigation.navigate('Compare')}
               scaleTo={0.95}
+              accessibilityRole="button"
+              accessibilityLabel="Comparar productos"
             >
               <Feather name="columns" size={13} color={colors.primaryDark} />
-              <Text style={styles.miniVsCtaText}>VS</Text>
+              <Text style={styles.miniVsCtaText}>Comparar</Text>
             </PressableScale>
           </View>
         )}
@@ -2191,9 +2193,7 @@ const HistoryScreen = ({ route, navigation }) => {
               accessibilityRole="button"
               accessibilityLabel="Comparar productos"
             >
-              <View style={styles.vsTagBadge}>
-                <Text style={styles.vsTagText}>VS</Text>
-              </View>
+              <Feather name="columns" size={13} color={colors.primaryDark} />
               <Text style={styles.vsPillText}>Comparar</Text>
             </PressableScale>
           </View>

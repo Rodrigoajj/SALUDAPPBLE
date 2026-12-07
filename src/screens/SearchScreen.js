@@ -201,10 +201,10 @@ const SearchScreen = ({ navigation }) => {
   const statusPillLabel = useMemo(() => {
     if (hasPantryItems && houseScore !== null) {
       if (streakWeeks > 0) {
-        return `Casa ${houseScore} · 🔥 ${streakWeeks} sem`;
+        return `Hogar ${houseScore}/100 · 🔥 ${streakWeeks} sem`;
       }
-      return `Casa ${houseScore} · ${safePantry.length} ${
-        safePantry.length === 1 ? 'ítem' : 'ítems'
+      return `Hogar ${houseScore}/100 · ${safePantry.length} ${
+        safePantry.length === 1 ? 'producto' : 'productos'
       }`;
     }
     if (streakWeeks > 0) {
@@ -424,7 +424,7 @@ const SearchScreen = ({ navigation }) => {
         <View style={styles.verifiedBadgesColumn}>
           <View style={styles.verifiedPill}>
             <Feather name="shield" size={11} color={colors.primaryDark} />
-            <Text style={styles.verifiedPillText}>Verified</Text>
+            <Text style={styles.verifiedPillText}>Verificado</Text>
           </View>
           {item.score != null && (
             <View style={styles.scoreMiniBadge}>
@@ -503,9 +503,10 @@ const SearchScreen = ({ navigation }) => {
             </View>
 
             {gradeStyle && (
-              <View style={[styles.nutriPill, { backgroundColor: gradeStyle.bg }]}>
-                <Text style={[styles.nutriPillText, { color: gradeStyle.text }]}>
-                  Nutri {grade.toUpperCase()}
+              <View style={styles.nutriPill}>
+                <View style={[styles.nutriDot, { backgroundColor: gradeStyle.bg }]} />
+                <Text style={styles.nutriPillText}>
+                  Ref. europea {grade.toUpperCase()}
                 </Text>
               </View>
             )}
@@ -513,7 +514,7 @@ const SearchScreen = ({ navigation }) => {
             {isVerified && (
               <View style={styles.verifiedInlineBadge}>
                 <Feather name="shield" size={10} color={colors.primaryDark} />
-                <Text style={styles.verifiedInlineText}>Verified</Text>
+                <Text style={styles.verifiedInlineText}>Verificado</Text>
               </View>
             )}
           </View>
@@ -612,7 +613,7 @@ const SearchScreen = ({ navigation }) => {
           </View>
         </PressableScale>
 
-        {/* Compact Status (Score de Casa + Racha) & Versus Strip */}
+        {/* Compact Status (Puntaje del hogar + Racha) & Comparar Strip */}
         <View style={[styles.statusVersusRow, { marginHorizontal: horizontalPadding }]}>
           <PressableScale
             style={styles.houseStatusPill}
@@ -623,7 +624,7 @@ const SearchScreen = ({ navigation }) => {
             }
             scaleTo={0.97}
             accessibilityRole="button"
-            accessibilityLabel={statusPillLabel}
+            accessibilityLabel={`Puntaje del hogar: ${statusPillLabel}`}
           >
             <View style={[styles.houseStatusIconWrap, { backgroundColor: houseTone.iconBg }]}>
               <Feather name="home" size={13} color={houseTone.iconColor} />
@@ -645,7 +646,7 @@ const SearchScreen = ({ navigation }) => {
             accessibilityLabel="Comparar productos"
           >
             <View style={styles.vsBadge}>
-              <Text style={styles.vsBadgeText}>VS</Text>
+              <Feather name="columns" size={13} color={colors.primaryDark} />
             </View>
             <Text style={[styles.versusPillText, isCompact && styles.versusPillTextCompact]}>
               Comparar
@@ -684,7 +685,7 @@ const SearchScreen = ({ navigation }) => {
                       ]}
                       numberOfLines={1}
                     >
-                      {dailyInsight.badgeLabel || 'Mito vs Ciencia'}
+                      {dailyInsight.badgeLabel || 'Dato del día'}
                     </Text>
                   </View>
                 </View>
@@ -738,26 +739,28 @@ const SearchScreen = ({ navigation }) => {
         )}
 
         {/* Verified Carousel */}
-        <View style={styles.sectionBlock}>
-          <View style={[styles.verifiedTitleRow, { paddingHorizontal: horizontalPadding }]}>
-            <View style={styles.verifiedHeaderIcon}>
-              <Feather name="shield" size={14} color={colors.primary} />
+        {verifiedProducts.length > 0 && (
+          <View style={styles.sectionBlock}>
+            <View style={[styles.verifiedTitleRow, { paddingHorizontal: horizontalPadding }]}>
+              <View style={styles.verifiedHeaderIcon}>
+                <Feather name="shield" size={14} color={colors.primary} />
+              </View>
+              <Text style={styles.sectionTitle}>Verificados</Text>
             </View>
-            <Text style={styles.sectionTitle}>Verificados</Text>
-          </View>
 
-          <FlatList
-            horizontal
-            data={verifiedProducts}
-            renderItem={renderVerifiedCard}
-            keyExtractor={(item) => item.id || item.barcode}
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={[
-              styles.carouselList,
-              { paddingHorizontal: horizontalPadding },
-            ]}
-          />
-        </View>
+            <FlatList
+              horizontal
+              data={verifiedProducts}
+              renderItem={renderVerifiedCard}
+              keyExtractor={(item) => item.id || item.barcode}
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={[
+                styles.carouselList,
+                { paddingHorizontal: horizontalPadding },
+              ]}
+            />
+          </View>
+        )}
       </ScrollView>
     );
   };
@@ -1621,13 +1624,23 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
   nutriPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: colors.surfaceAlt,
     paddingHorizontal: 8,
     paddingVertical: 3,
     borderRadius: radii.full,
   },
+  nutriDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
   nutriPillText: {
     ...typography.micro,
-    fontWeight: '700',
+    color: colors.text.secondary,
+    fontWeight: '600',
     fontSize: 10,
   },
   verifiedInlineBadge: {

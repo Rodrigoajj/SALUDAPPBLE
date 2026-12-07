@@ -27,41 +27,28 @@ const SHORT_PROFILE_LABELS = {
 const FEATURE_HIGHLIGHTS = [
   {
     icon: 'coffee',
-    title: 'Alimentos y Bebidas',
-    tag: 'Sellos · Aditivos',
+    title: 'Alimentos y bebidas',
+    tag: 'Sellos MINSAL · Aditivos e ingredientes',
     bg: colors.status.successBg,
     color: colors.status.success,
   },
   {
     icon: 'droplet',
-    title: 'Cosméticos e Higiene',
-    tag: 'INCI · Alérgenos',
+    title: 'Cuidado personal y cosméticos',
+    tag: 'Ingredientes · Posibles irritantes y alérgenos',
     bg: colors.status.infoBg,
     color: colors.status.info,
   },
   {
     icon: 'activity',
-    title: 'Suplementos y OTC',
-    tag: 'Activos · Pureza',
+    title: 'Suplementos',
+    tag: 'Fórmula limpia · Alertas según tus preferencias',
     bg: colors.status.warningBg,
     color: colors.status.warning,
   },
 ];
 
-const TRUST_PILLS = [
-  {
-    icon: 'book-open',
-    title: 'Fuentes abiertas',
-    meta: 'Open Food Facts · Open Beauty Facts · OpenFDA',
-  },
-  {
-    icon: 'lock',
-    title: 'Privacidad local',
-    meta: 'Tu perfil e historial viven en tu dispositivo',
-  },
-];
-
-const TOTAL_STEPS = 3;
+const TOTAL_STEPS = 2;
 
 const OnboardingScreen = () => {
   const { completeOnboarding } = useApp();
@@ -92,12 +79,8 @@ const OnboardingScreen = () => {
     }
   };
 
-  const handleNext = () => {
-    if (step < TOTAL_STEPS - 1) {
-      setStep((prev) => prev + 1);
-    } else {
-      handleComplete();
-    }
+  const handleGoToPreferences = () => {
+    setStep(1);
   };
 
   const handleBack = () => {
@@ -126,7 +109,7 @@ const OnboardingScreen = () => {
         Entiende lo que consumes
       </Text>
       <Text style={[styles.subtitle, styles.subtitleCentered]}>
-        Escanea cualquier etiqueta y evalúa sus ingredientes al instante.
+        Escanea alimentos y productos de cuidado personal para entender sus ingredientes en segundos.
       </Text>
 
       <View style={styles.featureList}>
@@ -141,6 +124,13 @@ const OnboardingScreen = () => {
             </View>
           </View>
         ))}
+      </View>
+
+      <View style={styles.privacyInlineNote}>
+        <Feather name="lock" size={14} color={colors.primaryDark} />
+        <Text style={styles.privacyInlineText}>
+          Privacidad local: tu historial y preferencias viven solo en tu equipo.
+        </Text>
       </View>
     </View>
   );
@@ -166,11 +156,18 @@ const OnboardingScreen = () => {
       </View>
 
       <Text style={[styles.title, isCompact && styles.titleCompact]}>
-        Tu perfil de salud
+        Tus preferencias
       </Text>
       <Text style={styles.subtitle}>
-        Activa tus filtros para recibir alertas al escanear.
+        Elige qué ingredientes quieres vigilar al escanear. Puedes ajustarlo cuando quieras en Ajustes.
       </Text>
+
+      <View style={styles.orientativeInlineNote}>
+        <Feather name="info" size={15} color={colors.primaryDark} style={styles.orientativeIcon} />
+        <Text style={styles.orientativeInlineText}>
+          Uso orientativo con información de bases públicas; ante alergias o condiciones médicas, revisa siempre la etiqueta del envase.
+        </Text>
+      </View>
 
       <View style={styles.profileGrid}>
         {PROFILE_OPTIONS.map((option) => {
@@ -226,46 +223,12 @@ const OnboardingScreen = () => {
           );
         })}
       </View>
-    </View>
-  );
 
-  const renderStepDisclaimer = () => (
-    <View style={styles.stepContent}>
-      <View style={styles.stepIconLarge}>
-        <Feather name="check-circle" size={30} color={colors.primary} />
-      </View>
-
-      <Text style={[styles.title, isCompact && styles.titleCompact]}>
-        Aviso transparente
-      </Text>
-      <Text style={styles.subtitle}>
-        Información clara de fuentes abiertas, sin reemplazar consejo médico.
-      </Text>
-
-      <View style={styles.disclaimerCallout}>
-        <View style={styles.disclaimerCalloutHeader}>
-          <Feather name="alert-circle" size={16} color={colors.status.warning} />
-          <Text style={styles.disclaimerCalloutTitle}>Solo uso orientativo</Text>
-        </View>
-        <Text style={styles.disclaimerCalloutBody}>
-          Verifica siempre la etiqueta física ante alergias o condiciones médicas.
+      <View style={styles.privacyInlineNote}>
+        <Feather name="lock" size={14} color={colors.primaryDark} />
+        <Text style={styles.privacyInlineText}>
+          Se guarda solo en tu equipo y nunca se comparte con terceros.
         </Text>
-      </View>
-
-      <View style={styles.trustList}>
-        {TRUST_PILLS.map((item) => (
-          <View key={item.title} style={styles.trustRow}>
-            <View style={styles.trustIcon}>
-              <Feather name={item.icon} size={17} color={colors.primaryDark} />
-            </View>
-            <View style={styles.trustTextWrap}>
-              <Text style={styles.trustTitle}>{item.title}</Text>
-              <Text style={styles.trustMeta} numberOfLines={1}>
-                {item.meta}
-              </Text>
-            </View>
-          </View>
-        ))}
       </View>
     </View>
   );
@@ -280,7 +243,7 @@ const OnboardingScreen = () => {
         ]}
       >
         <View style={styles.dotsRow}>
-          {[0, 1, 2].map((index) => (
+          {Array.from({ length: TOTAL_STEPS }).map((_, index) => (
             <View
               key={index}
               style={[
@@ -292,18 +255,16 @@ const OnboardingScreen = () => {
           ))}
         </View>
 
-        {step < TOTAL_STEPS - 1 ? (
-          <PressableScale
-            onPress={handleComplete}
-            disabled={submitting}
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-            scaleTo={0.95}
-          >
-            <Text style={styles.skipText}>Omitir</Text>
-          </PressableScale>
-        ) : (
-          <Text style={styles.stepCounter}>3 / 3</Text>
-        )}
+        <PressableScale
+          onPress={handleComplete}
+          disabled={submitting}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          scaleTo={0.95}
+          accessibilityRole="button"
+          accessibilityLabel="Omitir y empezar"
+        >
+          <Text style={styles.skipText}>Omitir</Text>
+        </PressableScale>
       </View>
 
       <ScrollView
@@ -316,18 +277,57 @@ const OnboardingScreen = () => {
       >
         {step === 0 && renderStepWelcome()}
         {step === 1 && renderStepProfile()}
-        {step === 2 && renderStepDisclaimer()}
       </ScrollView>
 
       <View style={styles.footerOuter}>
-        <View
-          style={[
-            styles.footerInner,
-            onboardingContainer,
-            { paddingHorizontal: horizontalPadding + 4 },
-          ]}
-        >
-          {step > 0 && (
+        {step === 0 ? (
+          <View
+            style={[
+              styles.footerStacked,
+              onboardingContainer,
+              { paddingHorizontal: horizontalPadding + 4 },
+            ]}
+          >
+            <PressableScale
+              style={[styles.primaryButtonFull, submitting && styles.buttonDisabled]}
+              onPress={handleComplete}
+              disabled={submitting}
+              scaleTo={0.98}
+              accessibilityRole="button"
+              accessibilityLabel="Empezar a escanear"
+            >
+              {submitting ? (
+                <ActivityIndicator size="small" color={colors.white} />
+              ) : (
+                <>
+                  <Feather name="camera" size={18} color={colors.white} />
+                  <Text style={styles.primaryButtonText}>Empezar a escanear</Text>
+                </>
+              )}
+            </PressableScale>
+
+            <PressableScale
+              style={styles.secondaryFooterBtn}
+              onPress={handleGoToPreferences}
+              disabled={submitting}
+              scaleTo={0.98}
+              accessibilityRole="button"
+              accessibilityLabel="Personalizar alertas opcionales"
+            >
+              <Feather name="sliders" size={15} color={colors.primaryDark} />
+              <Text style={styles.secondaryFooterBtnText}>
+                Personalizar alertas (opcional)
+              </Text>
+            </PressableScale>
+          </View>
+        ) : (
+          <View
+            style={[
+              styles.footerInner,
+              onboardingContainer,
+              { paddingHorizontal: horizontalPadding + 4 },
+            ]}
+          >
             <PressableScale
               style={styles.backButton}
               onPress={handleBack}
@@ -338,30 +338,28 @@ const OnboardingScreen = () => {
             >
               <Feather name="chevron-left" size={20} color={colors.text.primary} />
             </PressableScale>
-          )}
 
-          <PressableScale
-            style={[styles.primaryButton, submitting && styles.buttonDisabled]}
-            onPress={handleNext}
-            disabled={submitting}
-            scaleTo={0.98}
-          >
-            {submitting ? (
-              <ActivityIndicator size="small" color={colors.white} />
-            ) : (
-              <>
-                <Text style={styles.primaryButtonText}>
-                  {step === TOTAL_STEPS - 1 ? 'Comenzar' : 'Siguiente'}
-                </Text>
-                <Feather
-                  name={step === TOTAL_STEPS - 1 ? 'check' : 'arrow-right'}
-                  size={18}
-                  color={colors.white}
-                />
-              </>
-            )}
-          </PressableScale>
-        </View>
+            <PressableScale
+              style={[styles.primaryButton, submitting && styles.buttonDisabled]}
+              onPress={handleComplete}
+              disabled={submitting}
+              scaleTo={0.98}
+              accessibilityRole="button"
+              accessibilityLabel="Empezar a escanear"
+            >
+              {submitting ? (
+                <ActivityIndicator size="small" color={colors.white} />
+              ) : (
+                <>
+                  <Text style={styles.primaryButtonText}>
+                    {activeCount > 0 ? 'Guardar y empezar' : 'Empezar a escanear'}
+                  </Text>
+                  <Feather name="arrow-right" size={18} color={colors.white} />
+                </>
+              )}
+            </PressableScale>
+          </View>
+        )}
       </View>
     </SafeAreaView>
   );
@@ -606,70 +604,51 @@ const styles = StyleSheet.create({
     backgroundColor: colors.primary,
     borderColor: colors.primary,
   },
-  disclaimerCallout: {
-    backgroundColor: colors.status.warningBg,
-    borderRadius: radii.lg,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: '#FDE68A',
-    marginBottom: spacing.md,
-  },
-  disclaimerCalloutHeader: {
+  privacyInlineNote: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-    marginBottom: 4,
-  },
-  disclaimerCalloutTitle: {
-    ...typography.bodyBold,
-    color: '#92400E',
-    fontSize: 14,
-  },
-  disclaimerCalloutBody: {
-    ...typography.caption,
-    color: '#78350F',
-    fontSize: 13,
-    lineHeight: 19,
-  },
-  trustList: {
-    gap: 10,
-  },
-  trustRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.surface,
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  trustIcon: {
-    width: 36,
-    height: 36,
-    borderRadius: radii.md,
-    backgroundColor: colors.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 12,
+    gap: 7,
+    marginTop: spacing.md + 2,
+    paddingHorizontal: spacing.sm,
   },
-  trustTextWrap: {
-    flex: 1,
-  },
-  trustTitle: {
-    ...typography.bodyBold,
-    color: colors.text.primary,
-    fontSize: 14,
-  },
-  trustMeta: {
+  privacyInlineText: {
     ...typography.micro,
     color: colors.text.secondary,
-    marginTop: 2,
+    fontSize: 12,
+    flexShrink: 1,
+    lineHeight: 17,
+  },
+  orientativeInlineNote: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: colors.surfaceAlt,
+    borderRadius: radii.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderWidth: 1,
+    borderColor: colors.border,
+    marginBottom: spacing.md,
+  },
+  orientativeIcon: {
+    marginTop: 1,
+  },
+  orientativeInlineText: {
+    ...typography.caption,
+    color: colors.text.secondary,
+    fontSize: 12.5,
+    lineHeight: 18,
+    flex: 1,
   },
   footerOuter: {
     backgroundColor: colors.surface,
     borderTopWidth: 1,
     borderTopColor: colors.borderLight,
+  },
+  footerStacked: {
+    paddingVertical: spacing.md,
+    gap: 8,
   },
   footerInner: {
     flexDirection: 'row',
@@ -696,6 +675,33 @@ const styles = StyleSheet.create({
     borderRadius: radii.md,
     gap: 8,
     ...shadows.sm,
+  },
+  primaryButtonFull: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.primary,
+    height: 50,
+    paddingHorizontal: spacing.lg,
+    borderRadius: radii.md,
+    gap: 8,
+    ...shadows.sm,
+  },
+  secondaryFooterBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.primarySoft,
+    height: 44,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.md,
+    gap: 7,
+  },
+  secondaryFooterBtnText: {
+    ...typography.caption,
+    color: colors.primaryDark,
+    fontWeight: '700',
+    fontSize: 14,
   },
   buttonDisabled: {
     opacity: 0.7,
