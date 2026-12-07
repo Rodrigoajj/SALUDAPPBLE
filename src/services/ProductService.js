@@ -15,6 +15,48 @@ const MAX_RECENT_SEARCHES = 10;
 const SEARCH_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const MAX_SEARCH_CACHE_ENTRIES = 60;
 
+const EXPLICIT_NDC_REGEX = /^(?:\d{4}-\d{4}-\d{2}|\d{5}-\d{3}-\d{2}|\d{5}-\d{4}-\d{1,2})$/;
+
+function isExplicitNdcFormat(barcode) {
+  const raw = String(barcode || '').trim();
+  if (!raw) return false;
+  return EXPLICIT_NDC_REGEX.test(raw);
+}
+
+/**
+ * Returns true ONLY when a barcode looks like a US pharmacy UPC-A/EAN-13 (GS1 prefix 3 / 03)
+ * or an explicit hyphenated FDA NDC code. Non-US barcodes (such as Chilean 780... EAN-13
+ * or European 333... codes) return false so DailyMedAPI / OpenFDA is never queried uselessly.
+ *
+ * @param {string|number} barcode
+ * @returns {boolean}
+ */
+export function isLikelyUsPharmaBarcode(barcode) {
+  if (barcode === null || barcode === undefined) return false;
+  const raw = String(barcode).trim();
+  if (!raw) return false;
+
+  if (isExplicitNdcFormat(raw)) {
+    return true;
+  }
+
+  if (!/^\d+$/.test(raw)) {
+    return false;
+  }
+
+  // Standard US GS1 healthcare/drug UPC-A: 12 digits starting with '3'
+  if (raw.length === 12 && raw.startsWith('3')) {
+    return true;
+  }
+
+  // EAN-13 representation of a US drug UPC-A: 13 digits starting with '03'
+  if (raw.length === 13 && raw.startsWith('03')) {
+    return true;
+  }
+
+  return false;
+}
+
 function createNetworkError(message = 'Sin conexión a internet. Revisa tu red e inténtalo nuevamente.') {
   const err = new Error(message);
   err.code = 'NETWORK_ERROR';
@@ -129,13 +171,23 @@ class ProductService {
     }
   }
 
+  _isPurgedVerifiedEntry(product) {
+    if (!product || typeof product !== 'object') return false;
+    const id = String(product.id || '').trim();
+    const barcode = String(product.barcode || '').trim();
+    const claimsVerified =
+      id.startsWith('verified_') || product.source === 'SaludAppble Verified';
+    if (!claimsVerified) return false;
+    return !this.findVerifiedLocal(id) && !(barcode && this.findVerifiedLocal(barcode));
+  }
+
   async getLocalProduct(barcode) {
     const cleanBarcode = String(barcode || '').trim();
     if (!cleanBarcode) return null;
 
     const products = await this.readProductCache();
     const cached = products[cleanBarcode] || null;
-    if (!cached) return null;
+    if (!cached || this._isPurgedVerifiedEntry(cached)) return null;
 
     // Touch LRU timestamp lazily
     cached.lastAccessed = Date.now();
@@ -236,6 +288,7 @@ class ProductService {
           userProfile
         );
       }
+      return null;
     }
 
     // 2. Check versioned local cache
@@ -303,39 +356,77 @@ class ProductService {
     return null;
   }
 
+  isLikelyUsPharmaBarcode(barcode) {
+    return isLikelyUsPharmaBarcode(barcode);
+  }
+
   async searchExternalAPIs(barcode) {
-    const apis = [
-      { name: 'OpenFoodFacts', api: OpenFoodFactsAPI },
-      { name: 'OpenBeautyFacts', api: OpenBeautyFactsAPI },
-      { name: 'DailyMed', api: DailyMedAPI },
-    ];
+    const cleanBarcode = String(barcode || '').trim();
+    if (!cleanBarcode) return null;
+
+    const isUsPharma = isLikelyUsPharmaBarcode(cleanBarcode);
+    const isHyphenatedNdc = isExplicitNdcFormat(cleanBarcode);
+
+    // DailyMed / OpenFDA only index US NDC/UPC pharmacy codes — skip them on Chilean (780...)
+    // and other non-US barcodes so we never waste sequential network round-trips.
+    const apis = isHyphenatedNdc
+      ? [{ name: 'DailyMed', api: DailyMedAPI }]
+      : [
+          { name: 'OpenFoodFacts', api: OpenFoodFactsAPI },
+          { name: 'OpenBeautyFacts', api: OpenBeautyFactsAPI },
+          ...(isUsPharma ? [{ name: 'DailyMed', api: DailyMedAPI }] : []),
+        ];
 
     let networkErrorCount = 0;
     let successfulResponses = 0;
 
-    for (const { name, api } of apis) {
-      try {
-        await RateLimitService.checkRateLimit(name);
-        const product = await api.getProductByBarcode(barcode);
-        successfulResponses++;
-        if (product) return product;
-      } catch (error) {
-        if (error?.code === 'RATE_LIMIT_EXCEEDED' || error?.message?.includes('Rate limit exceeded')) {
-          continue;
-        }
-        if (error?.isNetworkError || error?.code === 'NETWORK_ERROR') {
-          networkErrorCount++;
-          continue;
-        }
-        // Unexpected non-network error on one source: continue trying the others
+    return new Promise((resolve, reject) => {
+      let pending = apis.length;
+      let settled = false;
+
+      if (pending === 0) {
+        resolve(null);
+        return;
       }
-    }
 
-    if (networkErrorCount > 0 && successfulResponses === 0) {
-      throw createNetworkError();
-    }
+      const finishIfDone = () => {
+        if (settled || pending > 0) return;
+        settled = true;
+        if (networkErrorCount > 0 && successfulResponses === 0) {
+          reject(createNetworkError());
+        } else {
+          resolve(null);
+        }
+      };
 
-    return null;
+      for (const { name, api } of apis) {
+        (async () => {
+          try {
+            await RateLimitService.checkRateLimit(name);
+            const product = await api.getProductByBarcode(cleanBarcode);
+            successfulResponses++;
+            if (product && !settled) {
+              settled = true;
+              resolve(product);
+              return;
+            }
+          } catch (error) {
+            if (
+              error?.code === 'RATE_LIMIT_EXCEEDED' ||
+              error?.message?.includes('Rate limit exceeded')
+            ) {
+              // Rate-limited source: allow remaining sources to resolve
+            } else if (error?.isNetworkError || error?.code === 'NETWORK_ERROR') {
+              networkErrorCount++;
+            }
+            // Unexpected non-network error on one source: allow other sources to answer
+          } finally {
+            pending--;
+            finishIfDone();
+          }
+        })();
+      }
+    });
   }
 
   // --- NAME SEARCH (OFF + OBF + LOCAL CACHE + VERIFIED IN PARALLEL) ---
@@ -390,6 +481,7 @@ class ProductService {
     const matches = [];
     for (const rawProduct of entries) {
       if (!rawProduct || typeof rawProduct !== 'object') continue;
+      if (this._isPurgedVerifiedEntry(rawProduct)) continue;
       if (!this.matchesCategoryFilter(rawProduct, filter)) continue;
 
       const barcodeStr = String(rawProduct.barcode || rawProduct.id || '').trim();

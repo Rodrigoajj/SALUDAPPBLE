@@ -90,32 +90,32 @@ const RELATED_SUBCATEGORIES = {
 };
 
 const REMOTE_SEARCH_KEYWORDS = {
-  soda: { keyword: 'kombucha agua mineral sin azucar', filter: 'alimento' },
+  soda: { keyword: 'agua mineral', filter: 'alimento' },
   beverage: { keyword: 'te verde sin azucar', filter: 'alimento' },
-  water: { keyword: 'agua mineral natural', filter: 'alimento' },
-  alcohol: { keyword: 'kombucha sin alcohol', filter: 'alimento' },
-  dairy: { keyword: 'yogurt griego natural sin azucar', filter: 'alimento' },
-  'snack-sweet': { keyword: 'chocolate 85 cacao frutos secos', filter: 'alimento' },
-  'snack-salty': { keyword: 'galletas arroz integral sin sal', filter: 'alimento' },
-  cereal: { keyword: 'avena integral granola sin azucar', filter: 'alimento' },
+  water: { keyword: 'agua mineral', filter: 'alimento' },
+  alcohol: { keyword: 'agua mineral', filter: 'alimento' },
+  dairy: { keyword: 'yogurt griego natural', filter: 'alimento' },
+  'snack-sweet': { keyword: 'chocolate 85 cacao', filter: 'alimento' },
+  'snack-salty': { keyword: 'galletas arroz integral', filter: 'alimento' },
+  cereal: { keyword: 'avena integral', filter: 'alimento' },
   grains: { keyword: 'avena integral', filter: 'alimento' },
-  sauce: { keyword: 'salsa tomate natural sin azucar', filter: 'alimento' },
+  sauce: { keyword: 'salsa tomate natural', filter: 'alimento' },
   'processed-meat': { keyword: 'garbanzos tostados', filter: 'alimento' },
-  'food-general': { keyword: 'avena integral natural', filter: 'alimento' },
-  'hair-care': { keyword: 'shampoo sin sulfatos', filter: 'higiene' },
+  'food-general': { keyword: 'avena integral', filter: 'alimento' },
+  'hair-care': { keyword: 'shampoo', filter: 'higiene' },
   'oral-care': { keyword: 'pasta dental natural', filter: 'higiene' },
-  deodorant: { keyword: 'desodorante sin aluminio', filter: 'higiene' },
-  'skincare-face': { keyword: 'crema hidratante ceramidas sin fragancia', filter: 'higiene' },
-  'sun-care': { keyword: 'protector solar fps 50', filter: 'higiene' },
-  'body-wash': { keyword: 'gel ducha suave sin sulfatos', filter: 'higiene' },
-  makeup: { keyword: 'crema hidratante sin fragancia', filter: 'higiene' },
-  fragrance: { keyword: 'desodorante natural sin fragancia', filter: 'higiene' },
-  'skincare-general': { keyword: 'cerave hidratante', filter: 'higiene' },
-  protein: { keyword: 'proteina aislada sin azucar', filter: 'suplemento' },
-  creatine: { keyword: 'creatina monohidrato pura', filter: 'suplemento' },
+  deodorant: { keyword: 'desodorante natural', filter: 'higiene' },
+  'skincare-face': { keyword: 'cerave', filter: 'higiene' },
+  'sun-care': { keyword: 'anthelios', filter: 'higiene' },
+  'body-wash': { keyword: 'shower gel', filter: 'higiene' },
+  makeup: { keyword: 'cerave', filter: 'higiene' },
+  fragrance: { keyword: 'desodorante natural', filter: 'higiene' },
+  'skincare-general': { keyword: 'cerave', filter: 'higiene' },
+  protein: { keyword: 'whey protein', filter: 'suplemento' },
+  creatine: { keyword: 'creatina monohidrato', filter: 'suplemento' },
   vitamin: { keyword: 'magnesio bisglicinato', filter: 'suplemento' },
   'pre-workout': { keyword: 'creatina monohidrato', filter: 'suplemento' },
-  'supplement-general': { keyword: 'proteina creatina', filter: 'suplemento' },
+  'supplement-general': { keyword: 'creatina monohidrato', filter: 'suplemento' },
 };
 
 function normalizeText(value) {
@@ -601,8 +601,38 @@ function buildSwapReason(original, candidate, origScore, candScore, userProfile,
   return clampReason(parts, fallback);
 }
 
+function getVerifiedPoolSafe() {
+  if (typeof VerifiedService?.getAllVerified !== 'function') return [];
+  const raw = VerifiedService.getAllVerified();
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item) => item && typeof item === 'object' && item.name);
+}
+
+/**
+ * Rejects stale/removed verified entries that may still live in AsyncStorage cache
+ * from older app versions so fabricated or purged SKUs are never suggested as swaps.
+ */
+function isPurgedVerifiedArtifact(product) {
+  if (!product || typeof product !== 'object') return false;
+  const id = String(product.id || '').trim();
+  const barcode = String(product.barcode || '').trim();
+  const claimsVerified =
+    id.startsWith('verified_') || product.source === 'SaludAppble Verified';
+  if (!claimsVerified) return false;
+
+  if (typeof VerifiedService?.getVerifiedById !== 'function') {
+    return true;
+  }
+
+  return (
+    !VerifiedService.getVerifiedById(id) &&
+    !(barcode && VerifiedService.getVerifiedById(barcode))
+  );
+}
+
 function evaluateCandidate(original, origScore, origDomain, origSub, candidate, source, userProfile) {
   if (!candidate || typeof candidate !== 'object' || !candidate.name) return null;
+  if (isPurgedVerifiedArtifact(candidate)) return null;
   if (isSameProduct(original, candidate)) return null;
 
   const candSub = inferProductSubCategory(candidate);
@@ -735,14 +765,13 @@ export function getQuickVerifiedSwapsSync(product, userProfile = null, maxResult
   const origDomain = getBroadDomain(origScore.category, origSub);
   if (origDomain === 'medication') return [];
 
-  const allVerified = typeof VerifiedService?.getAllVerified === 'function'
-    ? VerifiedService.getAllVerified() || []
-    : [];
+  const allVerified = getVerifiedPoolSafe();
 
   const results = [];
   const seenKeys = new Set();
 
   for (const item of allVerified) {
+    if (!item || typeof item !== 'object') continue;
     const key = getCandidateKey(item);
     if (seenKeys.has(key)) continue;
 
@@ -837,9 +866,7 @@ export async function findBetterAlternatives(product, userProfile = null, option
   };
 
   // 1. Verified catalog
-  const allVerified = typeof VerifiedService?.getAllVerified === 'function'
-    ? VerifiedService.getAllVerified() || []
-    : [];
+  const allVerified = getVerifiedPoolSafe();
   tryAddPool(allVerified, 'verified');
 
   // 2. Local product cache
