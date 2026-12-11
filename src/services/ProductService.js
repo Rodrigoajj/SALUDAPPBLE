@@ -320,27 +320,28 @@ class ProductService {
 
     const startedAt = Date.now();
 
-    // 1. Direct lookup for internal SaludAppble Verified IDs
+    // 1. Direct lookup in curated SaludAppble Verified catalog (both verified_* IDs and real EAN/UPC barcodes)
+    const verifiedMatch = this.findVerifiedLocal(cleanBarcode);
+    if (verifiedMatch) {
+      const evaluated = await this.evaluateWithProfile(
+        { ...verifiedMatch, source: verifiedMatch.source || 'SaludAppble Verified' },
+        userProfile
+      );
+      const flags = this._extractTelemetryProductFlags(evaluated);
+      this._safeTrack(() =>
+        TelemetryService.trackScanHit({
+          source: 'Verified',
+          category: evaluated?.category,
+          barcode: cleanBarcode,
+          latencyMs: Date.now() - startedAt,
+          hasIngredients: flags.hasIngredients,
+          hasNutrition: flags.hasNutrition,
+        })
+      );
+      return evaluated;
+    }
+
     if (cleanBarcode.startsWith('verified_')) {
-      const verifiedMatch = this.findVerifiedLocal(cleanBarcode);
-      if (verifiedMatch) {
-        const evaluated = await this.evaluateWithProfile(
-          { ...verifiedMatch, source: verifiedMatch.source || 'SaludAppble Verified' },
-          userProfile
-        );
-        const flags = this._extractTelemetryProductFlags(evaluated);
-        this._safeTrack(() =>
-          TelemetryService.trackScanHit({
-            source: 'Verified',
-            category: evaluated?.category,
-            barcode: cleanBarcode,
-            latencyMs: Date.now() - startedAt,
-            hasIngredients: flags.hasIngredients,
-            hasNutrition: flags.hasNutrition,
-          })
-        );
-        return evaluated;
-      }
       this._safeTrack(() =>
         TelemetryService.trackScanNotFound({
           barcode: cleanBarcode,
@@ -433,28 +434,7 @@ class ProductService {
       return evaluatedLocal;
     }
 
-    // 5. Fallback to curated SaludAppble Verified catalog by real barcode (works offline too)
-    const verifiedByBarcode = this.findVerifiedLocal(cleanBarcode);
-    if (verifiedByBarcode) {
-      const evaluated = await this.evaluateWithProfile(
-        { ...verifiedByBarcode, source: verifiedByBarcode.source || 'SaludAppble Verified' },
-        userProfile
-      );
-      const flags = this._extractTelemetryProductFlags(evaluated);
-      this._safeTrack(() =>
-        TelemetryService.trackScanHit({
-          source: 'Verified',
-          category: evaluated?.category,
-          barcode: cleanBarcode,
-          latencyMs: Date.now() - startedAt,
-          hasIngredients: flags.hasIngredients,
-          hasNutrition: flags.hasNutrition,
-        })
-      );
-      return evaluated;
-    }
-
-    // 6. Distinguish network failure vs legitimate product-not-found
+    // 5. Distinguish network failure vs legitimate product-not-found
     if (apiNetworkError) {
       this._safeTrack(() =>
         TelemetryService.trackScanNetworkError({
