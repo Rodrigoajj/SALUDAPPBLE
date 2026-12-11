@@ -7,7 +7,8 @@
  * 3. Bounded remote fallback (`ProductService.searchByName`) ONLY when local + verified < maxResults
  *
  * Uses `computeProductHealthScore` from `HabitService` (single source of truth with AIService)
- * and guarantees strict domain isolation (never suggests shampoo for soda or snacks for deodorant).
+ * and guarantees strict domain isolation (never suggests shampoo for soda, peanut butter for
+ * tomato sauce, snacks for deodorant, or alternatives for medications).
  */
 import VerifiedService from './VerifiedService';
 import ProductService from './ProductService';
@@ -21,27 +22,46 @@ const VERDICT_RANK = {
 };
 
 const KNOWN_SUBCATEGORIES = new Set([
+  // Beverages
   'soda',
   'water',
+  'tea-infusion',
   'beverage',
   'alcohol',
+  // Dairy & Plant Milks
   'dairy',
+  'dairy-milk',
+  'dairy-yogurt',
+  'plant-milk',
+  // Breakfast, Grains, Pasta & Snacks
+  'oats-cereal',
+  'cereal',
+  'pasta-grain',
+  'grains',
+  'snack-healthy',
+  'chocolate-dark',
   'snack-sweet',
   'snack-salty',
-  'cereal',
-  'grains',
+  // Sauces, Oils & Meats
+  'tomato-sauce',
   'sauce',
+  'oil-healthy',
   'processed-meat',
   'food-general',
+  // Personal Care & Dermocosmetics
   'hair-care',
+  'shampoo',
   'oral-care',
   'deodorant',
   'skincare-face',
+  'body-lotion',
   'sun-care',
+  'sunscreen',
   'body-wash',
   'makeup',
   'fragrance',
   'skincare-general',
+  // Supplements & Medications
   'protein',
   'creatine',
   'vitamin',
@@ -51,6 +71,13 @@ const KNOWN_SUBCATEGORIES = new Set([
   'general',
 ]);
 
+const SUBCATEGORY_ALIASES = {
+  sunscreen: 'sun-care',
+  shampoo: 'hair-care',
+  cereal: 'oats-cereal',
+  grains: 'pasta-grain',
+};
+
 const GENERIC_SUBCATEGORIES = new Set([
   'general',
   'food-general',
@@ -59,55 +86,213 @@ const GENERIC_SUBCATEGORIES = new Set([
 ]);
 
 const RELATED_SUBCATEGORIES = {
-  soda: ['soda', 'beverage', 'water'],
-  beverage: ['beverage', 'soda', 'water'],
-  water: ['water', 'beverage', 'soda'],
-  alcohol: ['soda', 'beverage', 'water'],
-  dairy: ['dairy'],
-  'snack-sweet': ['snack-sweet', 'cereal', 'snack-salty'],
-  'snack-salty': ['snack-salty', 'snack-sweet', 'cereal'],
-  cereal: ['cereal', 'grains', 'snack-sweet'],
-  grains: ['cereal', 'grains', 'snack-salty', 'snack-sweet'],
-  sauce: ['sauce'],
-  'processed-meat': ['snack-salty', 'food-general'],
-  'food-general': ['snack-salty', 'snack-sweet', 'cereal', 'dairy', 'sauce', 'food-general'],
-  'hair-care': ['hair-care'],
+  // Beverages
+  soda: ['soda', 'water', 'tea-infusion', 'beverage'],
+  beverage: ['beverage', 'tea-infusion', 'water', 'soda'],
+  'tea-infusion': ['tea-infusion', 'beverage', 'water'],
+  water: ['water', 'tea-infusion', 'beverage', 'soda'],
+  alcohol: ['water', 'tea-infusion', 'beverage', 'soda'],
+
+  // Dairy & Plant Milks
+  'dairy-yogurt': ['dairy-yogurt', 'dairy', 'dairy-milk', 'plant-milk'],
+  'dairy-milk': ['dairy-milk', 'plant-milk', 'dairy', 'dairy-yogurt'],
+  'plant-milk': ['plant-milk', 'dairy-milk', 'dairy', 'dairy-yogurt'],
+  dairy: ['dairy', 'dairy-yogurt', 'dairy-milk', 'plant-milk'],
+
+  // Breakfast, Grains & Pasta
+  'oats-cereal': ['oats-cereal', 'cereal', 'pasta-grain', 'grains', 'snack-healthy', 'snack-sweet'],
+  cereal: ['oats-cereal', 'cereal', 'pasta-grain', 'grains', 'snack-healthy', 'snack-sweet'],
+  'pasta-grain': ['pasta-grain', 'grains', 'oats-cereal', 'cereal'],
+  grains: ['pasta-grain', 'grains', 'oats-cereal', 'cereal'],
+
+  // Sauces, Spreads & Oils
+  'tomato-sauce': ['tomato-sauce'],
+  sauce: ['sauce', 'tomato-sauce'],
+  'oil-healthy': ['oil-healthy'],
+
+  // Snacks & Cocoa
+  'chocolate-dark': ['chocolate-dark', 'snack-healthy', 'snack-sweet'],
+  'snack-healthy': ['snack-healthy', 'snack-salty', 'snack-sweet', 'chocolate-dark'],
+  'snack-sweet': ['snack-sweet', 'chocolate-dark', 'snack-healthy', 'oats-cereal', 'snack-salty'],
+  'snack-salty': ['snack-salty', 'snack-healthy', 'snack-sweet'],
+  'processed-meat': ['snack-healthy', 'pasta-grain', 'snack-salty', 'food-general'],
+  'food-general': [
+    'snack-healthy',
+    'oats-cereal',
+    'pasta-grain',
+    'dairy-yogurt',
+    'dairy-milk',
+    'tomato-sauce',
+    'snack-salty',
+    'snack-sweet',
+    'food-general',
+  ],
+
+  // Personal Care & Dermocosmetics
+  'hair-care': ['hair-care', 'shampoo'],
+  shampoo: ['hair-care', 'shampoo'],
   'oral-care': ['oral-care'],
   deodorant: ['deodorant'],
-  'skincare-face': ['skincare-face', 'sun-care'],
-  'sun-care': ['sun-care', 'skincare-face'],
-  'body-wash': ['body-wash', 'skincare-face'],
+  'skincare-face': ['skincare-face', 'body-lotion', 'sun-care'],
+  'body-lotion': ['body-lotion', 'skincare-face'],
+  'sun-care': ['sun-care', 'sunscreen', 'skincare-face'],
+  sunscreen: ['sun-care', 'sunscreen', 'skincare-face'],
+  'body-wash': ['body-wash', 'body-lotion', 'skincare-face'],
   makeup: ['skincare-face', 'sun-care'],
   fragrance: ['deodorant', 'body-wash'],
-  'skincare-general': ['skincare-face', 'body-wash', 'sun-care', 'deodorant'],
+  'skincare-general': ['skincare-face', 'body-lotion', 'body-wash', 'sun-care', 'deodorant'],
+
+  // Supplements
   protein: ['protein', 'creatine'],
   creatine: ['creatine', 'protein'],
-  vitamin: ['vitamin', 'protein', 'creatine'],
+  vitamin: ['vitamin', 'creatine', 'protein'],
   'pre-workout': ['creatine', 'vitamin', 'protein'],
-  'supplement-general': ['protein', 'creatine', 'vitamin'],
+  'supplement-general': ['creatine', 'protein', 'vitamin'],
+
   medicamento: [],
   general: [],
 };
 
+const CATEGORY_FALLBACK_SUBCATEGORIES = {
+  bebida: ['water', 'tea-infusion', 'beverage'],
+  alimento: ['oats-cereal', 'pasta-grain', 'dairy-yogurt', 'dairy-milk', 'snack-healthy', 'snack-salty'],
+  higiene: ['skincare-face', 'body-wash', 'hair-care', 'deodorant', 'sun-care'],
+  cosmetico: ['skincare-face', 'body-lotion', 'sun-care'],
+  suplemento: ['creatine', 'protein', 'vitamin'],
+  medicamento: [],
+};
+
+const SUBCATEGORY_RULES = {
+  personalCareTrigger: [
+    'shampoo', 'champu', 'acondicionador', 'conditioner', 'pasta dental', 'dentifrico',
+    'enjuague bucal', 'desodorante', 'deodorant', 'antitranspirante', 'protector solar',
+    'bloqueador solar', 'agua micelar', 'limpiador facial', 'cleanser', 'body wash',
+    'gel de ducha', 'jabon', 'serum facial', 'crema facial', 'crema hidratante',
+    'crema corporal', 'locion corporal', 'body lotion', 'moisturizing lotion',
+    'cicaplast', 'lipikar', 'cerave', 'cetaphil', 'vanicream',
+  ],
+  personalCare: [
+    { subCategory: 'sun-care', phrases: ['solar', 'bloqueador', 'sunscreen', 'sunblock', 'spf', 'fps', 'anthelios', 'proteccion solar'] },
+    { subCategory: 'oral-care', phrases: ['pasta dental', 'pasta de dientes', 'dentifrico', 'toothpaste', 'oral', 'enjuague bucal', 'colgate', 'pepsodent', 'oral-b'] },
+    { subCategory: 'hair-care', phrases: ['shampoo', 'champu', 'acondicionador', 'conditioner', 'cabello', 'pelo', 'capilar', 'mascarilla capilar', 'balsamo capilar'] },
+    { subCategory: 'deodorant', phrases: ['desodorante', 'deodorant', 'antitranspirante', 'axila', 'rexona', 'axe'] },
+    { subCategory: 'body-lotion', phrases: ['crema corporal', 'locion corporal', 'body lotion', 'moisturizing lotion', 'locion hidratante', 'lipikar', 'leche corporal', 'crema cuerpo'] },
+    { subCategory: 'skincare-face', phrases: ['serum', 'facial', 'rostro', 'cara', 'cleanser', 'limpiador', 'agua micelar', 'agua termal', 'tonico', 'contorno', 'crema hidratante', 'cicaplast', 'ceramidas', 'niacinamida', 'hialuronico', 'retinol', 'cerave', 'cetaphil'] },
+    { subCategory: 'makeup', phrases: ['maquillaje', 'makeup', 'labial', 'rimel', 'mascara de pestanas', 'base facial', 'polvo facial', 'rubor', 'corrector'] },
+    { subCategory: 'fragrance', phrases: ['perfume', 'colonia', 'eau de', 'parfum'] },
+    { subCategory: 'body-wash', phrases: ['jabon', 'soap', 'gel de ducha', 'shower gel', 'body wash', 'ducha', 'bano', 'castile'] },
+  ],
+  supplement: [
+    { subCategory: 'creatine', phrases: ['creatina', 'creatine'] },
+    { subCategory: 'pre-workout', phrases: ['pre-workout', 'pre workout', 'pre entreno'] },
+    { subCategory: 'protein', phrases: ['proteina', 'protein', 'whey', 'caseina', 'aislado', 'isolate', 'pea protein'] },
+    { subCategory: 'vitamin', phrases: ['magnesio', 'magnesium', 'vitamina', 'vitamin', 'multivitaminico', 'omega', 'zinc', 'hierro', 'colageno', 'probiotico', 'melatonina', 'ashwagandha', 'bcaa', 'glutamina', 'electrolitos'] },
+  ],
+  tomatoSauce: [
+    'salsa de tomate', 'salsa tomate', 'salsa italiana', 'salsa bolognesa', 'salsa bolonesa',
+    'salsa pomarola', 'pomarola', 'passata', 'pure de tomate', 'tomate triturado',
+    'tuco', 'ketchup', 'salsa para pastas', 'salsa pasta', 'pasta sauce', 'tomato sauce', 'marinara',
+  ],
+  nutButterAndSpreads: [
+    'mantequilla de mani', 'pasta de mani', 'crema de mani', 'peanut butter',
+    'almond butter', 'mantequilla de almendra', 'hummus', 'tahini',
+  ],
+  oilHealthy: [
+    'aceite de oliva', 'aceite oliva', 'olive oil', 'aceite vegetal', 'aceite de maravilla',
+    'aceite de canola', 'aceite de palta', 'aceite de aguacate', 'aceite de coco',
+    'aceite de girasol', 'margarina',
+  ],
+  plantMilk: [
+    'bebida de avena', 'leche de avena', 'oat milk', 'bebida de almendra', 'bebida de almendras',
+    'leche de almendra', 'leche de almendras', 'almond milk', 'bebida de arroz', 'leche de arroz',
+    'bebida de soja', 'bebida de soya', 'leche de soja', 'leche de soya', 'soy milk',
+    'bebida de coco', 'leche de coco', 'bebida vegetal', 'not milk', 'notmilk', 'vilay',
+  ],
+  dairyYogurt: [
+    'yogurt', 'yogur', 'yoghurt', 'skyr', 'kefir', 'yogurt griego', 'yogur griego',
+  ],
+  dairyMilk: [
+    'leche', 'milk', 'queso', 'cheese', 'quesillo', 'ricotta', 'mantequilla', 'butter', 'lacteo', 'nata', 'crema de leche',
+  ],
+  teaInfusion: [
+    'te verde', 'te negro', 'te ceylan', 'te supremo', 'te club', 'te frio', 'te helado',
+    'ice tea', 'iced tea', 'fuze tea', 'infusion', 'manzanilla', 'hierba', 'matcha', 'mate',
+    'yerba mate', 'cafe', 'coffee', 'cold brew',
+  ],
+  soda: [
+    'kombucha', 'gaseosa', 'refresco', 'soda', 'cola', 'coca cola', 'coca-cola', 'pepsi',
+    'sprite', 'fanta', 'bilz', 'pap', 'kem', 'bebida energetica', 'energetica', 'energy drink',
+    'red bull', 'monster', 'jugo', 'nectar', 'zumo', 'juice', 'isotonica', 'gatorade', 'powerade', 'limonada',
+  ],
+  sauce: [
+    'salsa', 'mayonesa', 'mayo', 'mostaza', 'aderezo', 'vinagreta', 'pesto', 'alioli', 'bbq',
+  ],
+  processedMeat: [
+    'jamon', 'salchicha', 'vienesa', 'embutido', 'tocino', 'chorizo', 'salame', 'mortadela', 'cecina',
+  ],
+  snackSalty: [
+    'galletas de arroz', 'galleta de arroz', 'galletas saladas', 'cracker', 'crackers',
+    'papas fritas', 'chips', 'nachos', 'doritos', 'ramitas', 'suflitos', 'garbanzos tostados',
+    'mani salado', 'palomitas', 'popcorn', 'pretzel', 'snack salado', 'tostadas',
+  ],
+  oatsCereal: [
+    'avena', 'oats', 'granola', 'cereal', 'cereales', 'muesli', 'corn flakes',
+    'chocapic', 'zucaritas', 'froot loops', 'quinoa inflada',
+  ],
+  pastaGrain: [
+    'fideo', 'fideos', 'spaghetti', 'espagueti', 'tallarines', 'tallarin', 'corbatas',
+    'espirales', 'macarrones', 'penne', 'fetuccini', 'fettuccine', 'pasta',
+    'quinoa', 'quinua', 'arroz', 'lentejas', 'garbanzos', 'porotos', 'cuscus', 'trigo',
+    'sopa instantanea', 'maruchan', 'ramen',
+  ],
+  chocolateDark: [
+    'cacao', 'cacao amargo', 'cacao en polvo', 'chocolate amargo', 'chocolate negro',
+    'dark chocolate', 'colacao', 'nesquik', 'chocolate',
+  ],
+  snackHealthy: [
+    'frutos secos', 'mix nuts', 'puro nuts', 'almendras', 'nueces', 'castanas de caju',
+    'anacardos', 'pistachos', 'semillas', 'chia', 'linaza', 'mani sin sal',
+  ],
+  snackSweet: [
+    'galleta', 'galletas', 'cookie', 'cookies', 'oreo', 'triton', 'super 8',
+    'barra', 'barrita', 'protein bar', 'alfajor', 'brownie', 'queque', 'bizcocho',
+    'dulce', 'caramelo', 'gomita', 'chicle', 'bombon', 'confite', 'postre', 'helado',
+    'oblea', 'wafer', 'nutella', 'manjar', 'snack',
+  ],
+};
+
 const REMOTE_SEARCH_KEYWORDS = {
-  soda: { keyword: 'agua mineral', filter: 'alimento' },
-  beverage: { keyword: 'te verde sin azucar', filter: 'alimento' },
-  water: { keyword: 'agua mineral', filter: 'alimento' },
-  alcohol: { keyword: 'agua mineral', filter: 'alimento' },
-  dairy: { keyword: 'yogurt griego natural', filter: 'alimento' },
-  'snack-sweet': { keyword: 'chocolate 85 cacao', filter: 'alimento' },
-  'snack-salty': { keyword: 'galletas arroz integral', filter: 'alimento' },
-  cereal: { keyword: 'avena integral', filter: 'alimento' },
-  grains: { keyword: 'avena integral', filter: 'alimento' },
-  sauce: { keyword: 'salsa tomate natural', filter: 'alimento' },
-  'processed-meat': { keyword: 'garbanzos tostados', filter: 'alimento' },
-  'food-general': { keyword: 'avena integral', filter: 'alimento' },
-  'hair-care': { keyword: 'shampoo', filter: 'higiene' },
+  soda: { keyword: 'agua mineral cachantun', filter: 'alimento' },
+  beverage: { keyword: 'te negro supremo', filter: 'alimento' },
+  'tea-infusion': { keyword: 'te negro supremo', filter: 'alimento' },
+  water: { keyword: 'agua mineral cachantun', filter: 'alimento' },
+  alcohol: { keyword: 'agua mineral cachantun', filter: 'alimento' },
+  dairy: { keyword: 'yogurt natural colun', filter: 'alimento' },
+  'dairy-milk': { keyword: 'leche descremada colun', filter: 'alimento' },
+  'dairy-yogurt': { keyword: 'yogurt natural colun', filter: 'alimento' },
+  'plant-milk': { keyword: 'bebida de avena vilay', filter: 'alimento' },
+  'oats-cereal': { keyword: 'avena integral quaker', filter: 'alimento' },
+  cereal: { keyword: 'avena integral quaker', filter: 'alimento' },
+  'pasta-grain': { keyword: 'spaghetti integral carozzi', filter: 'alimento' },
+  grains: { keyword: 'spaghetti integral carozzi', filter: 'alimento' },
+  'tomato-sauce': { keyword: 'passata tomate mutti', filter: 'alimento' },
+  sauce: { keyword: 'pasta de mani natural', filter: 'alimento' },
+  'oil-healthy': { keyword: 'aceite de oliva extra virgen', filter: 'alimento' },
+  'chocolate-dark': { keyword: 'cacao amargo 100', filter: 'alimento' },
+  'snack-healthy': { keyword: 'frutos secos sin sal', filter: 'alimento' },
+  'snack-sweet': { keyword: 'cacao amargo', filter: 'alimento' },
+  'snack-salty': { keyword: 'galleta de arroz quinoa', filter: 'alimento' },
+  'processed-meat': { keyword: 'espirales lentejas', filter: 'alimento' },
+  'food-general': { keyword: 'avena integral quaker', filter: 'alimento' },
+  'hair-care': { keyword: 'shampoo sin sulfatos', filter: 'higiene' },
+  shampoo: { keyword: 'shampoo sin sulfatos', filter: 'higiene' },
   'oral-care': { keyword: 'pasta dental natural', filter: 'higiene' },
   deodorant: { keyword: 'desodorante natural', filter: 'higiene' },
-  'skincare-face': { keyword: 'cerave', filter: 'higiene' },
+  'skincare-face': { keyword: 'cerave cleanser', filter: 'higiene' },
+  'body-lotion': { keyword: 'cerave moisturizing lotion', filter: 'higiene' },
   'sun-care': { keyword: 'anthelios', filter: 'higiene' },
-  'body-wash': { keyword: 'shower gel', filter: 'higiene' },
+  sunscreen: { keyword: 'anthelios', filter: 'higiene' },
+  'body-wash': { keyword: 'castile soap', filter: 'higiene' },
   makeup: { keyword: 'cerave', filter: 'higiene' },
   fragrance: { keyword: 'desodorante natural', filter: 'higiene' },
   'skincare-general': { keyword: 'cerave', filter: 'higiene' },
@@ -175,15 +360,34 @@ function getNutritionVal(product, field) {
   return parseNum(info[field]);
 }
 
+function canonicalizeSubCategory(sub) {
+  const norm = normalizeText(sub || '');
+  if (!norm) return '';
+  return SUBCATEGORY_ALIASES[norm] || norm;
+}
+
 function getBroadDomain(category, subCategory) {
   const cat = normalizeText(category);
-  const sub = normalizeText(subCategory);
+  const sub = canonicalizeSubCategory(subCategory);
 
   if (cat === 'medicamento' || sub === 'medicamento') return 'medication';
   if (
     cat === 'higiene' ||
     cat === 'cosmetico' ||
-    ['hair-care', 'oral-care', 'deodorant', 'skincare-face', 'sun-care', 'body-wash', 'makeup', 'fragrance', 'skincare-general'].includes(sub)
+    [
+      'hair-care',
+      'shampoo',
+      'oral-care',
+      'deodorant',
+      'skincare-face',
+      'body-lotion',
+      'sun-care',
+      'sunscreen',
+      'body-wash',
+      'makeup',
+      'fragrance',
+      'skincare-general',
+    ].includes(sub)
   ) {
     return 'personal_care';
   }
@@ -196,7 +400,30 @@ function getBroadDomain(category, subCategory) {
   if (
     cat === 'alimento' ||
     cat === 'bebida' ||
-    ['soda', 'water', 'beverage', 'alcohol', 'dairy', 'snack-sweet', 'snack-salty', 'cereal', 'grains', 'sauce', 'processed-meat', 'food-general'].includes(sub)
+    [
+      'soda',
+      'water',
+      'tea-infusion',
+      'beverage',
+      'alcohol',
+      'dairy',
+      'dairy-milk',
+      'dairy-yogurt',
+      'plant-milk',
+      'oats-cereal',
+      'cereal',
+      'pasta-grain',
+      'grains',
+      'tomato-sauce',
+      'sauce',
+      'oil-healthy',
+      'chocolate-dark',
+      'snack-healthy',
+      'snack-sweet',
+      'snack-salty',
+      'processed-meat',
+      'food-general',
+    ].includes(sub)
   ) {
     return 'food_drink';
   }
@@ -205,9 +432,12 @@ function getBroadDomain(category, subCategory) {
 }
 
 function getFoodSubDomain(subCategory) {
-  if (['soda', 'water', 'beverage', 'alcohol'].includes(subCategory)) return 'drink';
-  if (subCategory === 'dairy') return 'dairy';
-  if (subCategory === 'sauce') return 'sauce';
+  const sub = canonicalizeSubCategory(subCategory);
+  if (['soda', 'water', 'tea-infusion', 'beverage', 'alcohol'].includes(sub)) return 'drink';
+  if (['dairy', 'dairy-milk', 'dairy-yogurt', 'plant-milk'].includes(sub)) return 'dairy';
+  if (sub === 'tomato-sauce') return 'tomato-sauce';
+  if (sub === 'sauce') return 'sauce';
+  if (sub === 'oil-healthy') return 'oil';
   return 'solid';
 }
 
@@ -222,65 +452,40 @@ export function inferProductSubCategory(product) {
   if (!product || typeof product !== 'object') return 'general';
 
   const resolvedCat = AIService.resolveCategory(product);
-  const rawSub = normalizeText(product.subCategory || '');
-  const normalizedRawSub = rawSub === 'grains' ? 'cereal' : rawSub;
+  const rawSub = canonicalizeSubCategory(product.subCategory || '');
 
-  if (normalizedRawSub && KNOWN_SUBCATEGORIES.has(normalizedRawSub) && !GENERIC_SUBCATEGORIES.has(normalizedRawSub)) {
-    return normalizedRawSub;
+  if (rawSub && KNOWN_SUBCATEGORIES.has(rawSub) && !GENERIC_SUBCATEGORIES.has(rawSub)) {
+    return rawSub;
   }
 
   const nameNorm = normalizeText(product.name || '');
+  const brandNorm = normalizeText(product.brand || '');
   const tagsNorm = normalizeText(Array.isArray(product.tags) ? product.tags.join(' ') : '');
-  const combined = `${nameNorm} ${tagsNorm}`.trim();
+  const combined = `${nameNorm} ${brandNorm} ${tagsNorm}`.trim();
 
   if (resolvedCat === 'medicamento') return 'medicamento';
 
-  // 1. Personal care & hygiene first (prevents "agua micelar" -> water, "pasta dental" -> food)
+  // 1. Personal care & hygiene first (prevents "agua micelar" -> water, "pasta dental" -> pasta)
   if (
     resolvedCat === 'higiene' ||
     resolvedCat === 'cosmetico' ||
-    matchesAny(nameNorm, [
-      'shampoo', 'champu', 'acondicionador', 'conditioner', 'pasta dental', 'dentifrico',
-      'enjuague bucal', 'desodorante', 'deodorant', 'antitranspirante', 'protector solar',
-      'bloqueador solar', 'agua micelar', 'limpiador facial', 'cleanser', 'body wash',
-      'gel de ducha', 'jabon', 'serum facial', 'crema facial', 'crema hidratante',
-    ])
+    matchesAny(nameNorm, SUBCATEGORY_RULES.personalCareTrigger)
   ) {
-    if (matchesAny(combined, ['solar', 'bloqueador', 'sunscreen', 'sunblock', 'spf', 'fps', 'anthelios', 'proteccion solar'])) {
-      return 'sun-care';
-    }
-    if (matchesAny(combined, ['pasta dental', 'pasta de dientes', 'dentifrico', 'toothpaste', 'oral', 'enjuague bucal', 'colgate', 'pepsodent', 'oral-b'])) {
-      return 'oral-care';
-    }
-    if (matchesAny(combined, ['shampoo', 'champu', 'acondicionador', 'conditioner', 'cabello', 'pelo', 'capilar', 'mascarilla capilar', 'balsamo capilar'])) {
-      return 'hair-care';
-    }
-    if (matchesAny(combined, ['desodorante', 'deodorant', 'antitranspirante', 'axila', 'rexona'])) {
-      return 'deodorant';
-    }
-    if (matchesAny(combined, ['serum', 'facial', 'rostro', 'cara', 'cleanser', 'limpiador', 'agua micelar', 'agua termal', 'tonico', 'contorno', 'crema hidratante', 'ceramidas', 'niacinamida', 'hialuronico', 'retinol', 'cerave'])) {
-      return 'skincare-face';
-    }
-    if (matchesAny(combined, ['maquillaje', 'makeup', 'labial', 'rimel', 'mascara de pestanas', 'base facial', 'polvo facial', 'rubor', 'corrector'])) {
-      return 'makeup';
-    }
-    if (matchesAny(combined, ['perfume', 'colonia', 'eau de', 'parfum'])) {
-      return 'fragrance';
-    }
-    if (matchesAny(combined, ['jabon', 'soap', 'gel de ducha', 'shower gel', 'body wash', 'ducha', 'bano', 'castile'])) {
-      return 'body-wash';
+    for (const rule of SUBCATEGORY_RULES.personalCare) {
+      if (matchesAny(combined, rule.phrases)) {
+        return rule.subCategory;
+      }
     }
     return 'skincare-general';
   }
 
   // 2. Supplements (note: protein bars classified as alimento stay snack-sweet!)
-  const isBarOrCookie = matchesAny(nameNorm, ['barra', 'barrita', 'bar', 'galleta', 'cookie', 'brownie', 'alfajor']);
+  const isBarOrCookie = matchesAny(nameNorm, ['barra', 'barrita', 'bar', 'galleta', 'galletas', 'cookie', 'cookies', 'brownie', 'alfajor', 'oblea', 'wafer']);
   if (resolvedCat === 'suplemento' && !isBarOrCookie) {
-    if (matchesAny(combined, ['creatina', 'creatine'])) return 'creatine';
-    if (matchesAny(combined, ['pre-workout', 'pre workout', 'pre entreno'])) return 'pre-workout';
-    if (matchesAny(combined, ['proteina', 'protein', 'whey', 'caseina', 'aislado', 'isolate', 'pea protein'])) return 'protein';
-    if (matchesAny(combined, ['magnesio', 'magnesium', 'vitamina', 'vitamin', 'multivitaminico', 'omega', 'zinc', 'hierro', 'colageno', 'probiotico', 'melatonina', 'ashwagandha', 'bcaa', 'glutamina', 'electrolitos'])) {
-      return 'vitamin';
+    for (const rule of SUBCATEGORY_RULES.supplement) {
+      if (matchesAny(combined, rule.phrases)) {
+        return rule.subCategory;
+      }
     }
     return 'supplement-general';
   }
@@ -290,98 +495,107 @@ export function inferProductSubCategory(product) {
     return 'alcohol';
   }
 
-  // Nut butters belong to food/sauce, not dairy
-  const isNutButter = matchesAny(nameNorm, [
-    'mantequilla de mani', 'crema de mani', 'peanut butter', 'almond butter', 'mantequilla de almendra',
-  ]);
-  if (isNutButter) return 'sauce';
+  // Tomato sauces & pasta sauces (check BEFORE generic sauce and BEFORE pasta-grain!)
+  if (matchesAny(combined, SUBCATEGORY_RULES.tomatoSauce)) {
+    return 'tomato-sauce';
+  }
 
-  // Dairy & plant-based milk alternatives
-  if (
-    matchesAny(combined, [
-      'yogurt', 'yogur', 'yoghurt', 'leche', 'milk', 'bebida de avena', 'bebida de almendra',
-      'bebida de almendras', 'bebida de soja', 'bebida de soya', 'bebida de coco', 'bebida vegetal',
-      'queso', 'cheese', 'mantequilla', 'butter', 'kefir', 'lacteo', 'nata', 'crema de leche',
-    ])
-  ) {
-    return 'dairy';
+  // Nut butters & hummus belong to sauce/spreads (check BEFORE dairy & pasta!)
+  if (matchesAny(nameNorm, SUBCATEGORY_RULES.nutButterAndSpreads)) {
+    return 'sauce';
+  }
+
+  // Culinary oils & spreads (check BEFORE dairy/food-general)
+  if (matchesAny(nameNorm, SUBCATEGORY_RULES.oilHealthy)) {
+    return 'oil-healthy';
+  }
+
+  // Plant-based milk alternatives (check BEFORE dairy, oats-cereal, and soda!)
+  if (matchesAny(combined, SUBCATEGORY_RULES.plantMilk)) {
+    return 'plant-milk';
+  }
+
+  // Dairy yogurt & fermented dairy (check BEFORE dairy-milk!)
+  if (matchesAny(combined, SUBCATEGORY_RULES.dairyYogurt)) {
+    return 'dairy-yogurt';
+  }
+
+  // "Chocolate con leche" / "chocolate blanco" are chocolates, NOT fluid milk ("Leche con chocolate" stays dairy-milk)
+  if (matchesAny(nameNorm, ['chocolate con leche', 'chocolate blanco', 'milk chocolate', 'white chocolate'])) {
+    return 'chocolate-dark';
+  }
+
+  // Dairy milk & cheeses
+  if (matchesAny(combined, SUBCATEGORY_RULES.dairyMilk)) {
+    return 'dairy-milk';
   }
 
   // Sparkling/still water (guard aguacate/avocado)
   if (
-    matchesAny(nameNorm, ['agua mineral', 'agua purificada', 'agua con gas', 'agua sin gas', 'sparkling water', 'mineral water', 'cachantun', 'vital sin sodio', 'benedictino']) ||
+    matchesAny(combined, ['agua mineral', 'agua purificada', 'agua con gas', 'agua sin gas', 'sparkling water', 'mineral water', 'cachantun', 'vital sin sodio', 'vital de chanquihue', 'benedictino']) ||
     (matchesAny(nameNorm, ['agua', 'water']) && !matchesAny(nameNorm, ['aguacate', 'avocado']))
   ) {
     return 'water';
   }
 
   // Tea / coffee / herbal infusions
-  if (matchesAny(combined, ['te verde', 'te negro', 'te frio', 'te helado', 'ice tea', 'iced tea', 'fuze tea', 'infusion', 'matcha', 'mate', 'cafe', 'coffee', 'cold brew'])) {
-    return 'beverage';
+  if (matchesAny(combined, SUBCATEGORY_RULES.teaInfusion)) {
+    return 'tea-infusion';
   }
 
   // Sodas, juices, energy drinks, kombucha
-  if (
-    matchesAny(combined, [
-      'kombucha', 'gaseosa', 'refresco', 'soda', 'cola', 'coca cola', 'coca-cola', 'pepsi',
-      'sprite', 'fanta', 'bilz', 'pap', 'kem', 'bebida energetica', 'energetica', 'energy drink',
-      'red bull', 'monster', 'jugo', 'nectar', 'zumo', 'juice', 'isotonica', 'gatorade', 'powerade', 'limonada',
-    ]) ||
-    resolvedCat === 'bebida'
-  ) {
+  if (matchesAny(combined, SUBCATEGORY_RULES.soda) || resolvedCat === 'bebida') {
     return 'soda';
   }
 
-  // Sauces & condiments
-  if (matchesAny(combined, ['salsa', 'ketchup', 'mayonesa', 'mayo', 'mostaza', 'aderezo', 'vinagreta', 'pesto', 'hummus'])) {
+  // Other sauces & condiments
+  if (matchesAny(combined, SUBCATEGORY_RULES.sauce)) {
     return 'sauce';
   }
 
   // Processed meats
-  if (matchesAny(combined, ['jamon', 'salchicha', 'vienesa', 'embutido', 'tocino', 'chorizo', 'salame', 'mortadela', 'cecina'])) {
+  if (matchesAny(combined, SUBCATEGORY_RULES.processedMeat)) {
     return 'processed-meat';
   }
 
-  // Salty snacks (check BEFORE sweet cookies so "galletas de arroz" / "galletas saladas" map here!)
-  if (
-    matchesAny(combined, [
-      'galletas de arroz', 'galleta de arroz', 'galletas saladas', 'cracker', 'crackers',
-      'papas fritas', 'chips', 'nachos', 'doritos', 'ramitas', 'suflitos', 'garbanzos tostados',
-      'mani salado', 'palomitas', 'popcorn', 'pretzel', 'snack salado', 'tostadas',
-    ])
-  ) {
+  // Salty snacks (check BEFORE sweet cookies & rice/grains so "galletas de arroz" map here!)
+  if (matchesAny(combined, SUBCATEGORY_RULES.snackSalty)) {
     return 'snack-salty';
   }
 
-  // Cereals, oats, granola
-  if (
-    matchesAny(combined, [
-      'avena', 'oats', 'granola', 'cereal', 'cereales', 'muesli', 'corn flakes', 'chocapic', 'zucaritas', 'quinoa inflada',
-    ]) &&
-    !isBarOrCookie
-  ) {
-    return 'cereal';
+  // Oats, granola & breakfast cereals
+  if (matchesAny(combined, SUBCATEGORY_RULES.oatsCereal) && !isBarOrCookie) {
+    return 'oats-cereal';
   }
 
-  // Sweet snacks, bars, chocolates, cookies, nuts
-  if (
-    matchesAny(combined, [
-      'chocolate', 'cacao', 'galleta', 'galletas', 'cookie', 'cookies', 'oreo', 'triton',
-      'barra', 'barrita', 'protein bar', 'alfajor', 'brownie', 'queque', 'bizcocho',
-      'dulce', 'caramelo', 'gomita', 'chicle', 'bombon', 'confite', 'postre', 'helado',
-      'frutos secos', 'almendras', 'nueces', 'mix frutos', 'oblea', 'wafer', 'snack',
-    ])
-  ) {
+  // Pastas, whole grains & legumes
+  if (matchesAny(combined, SUBCATEGORY_RULES.pastaGrain) && !isBarOrCookie) {
+    return 'pasta-grain';
+  }
+
+  // Pure cocoa & dark/milk chocolate bars (when not cookies/bars)
+  if (matchesAny(combined, SUBCATEGORY_RULES.chocolateDark) && !isBarOrCookie) {
+    return 'chocolate-dark';
+  }
+
+  // Nuts, seeds & whole-food snacks
+  if (matchesAny(combined, SUBCATEGORY_RULES.snackHealthy) && !isBarOrCookie) {
+    return 'snack-healthy';
+  }
+
+  // Sweet snacks, bars, cookies, desserts
+  if (matchesAny(combined, SUBCATEGORY_RULES.snackSweet)) {
     return 'snack-sweet';
   }
 
-  // Fallback to AIService detector (normalizing 'grains' -> 'cereal')
-  const detected = AIService.detectSubCategory(
-    product.name || '',
-    resolvedCat,
-    product.details?.ingredients || product.ingredientsSample || []
+  // Fallback to AIService detector (normalizing aliases cleanly)
+  const detected = canonicalizeSubCategory(
+    AIService.detectSubCategory(
+      product.name || '',
+      resolvedCat,
+      product.details?.ingredients || product.ingredientsSample || []
+    )
   );
-  if (detected === 'grains') return 'cereal';
   return detected || 'food-general';
 }
 
@@ -424,26 +638,29 @@ function getSubCategoryMatchTier(origDomain, origSub, candDomain, candSub, origZ
   if (origDomain === 'medication' || candDomain === 'medication') return 0;
   if (origDomain !== candDomain) return 0;
 
-  if (origSub && candSub && origSub === candSub) {
+  const normOrigSub = canonicalizeSubCategory(origSub);
+  const normCandSub = canonicalizeSubCategory(candSub);
+
+  if (normOrigSub && normCandSub && normOrigSub === normCandSub) {
     return 3; // Exact subcategory match
   }
 
-  const allowedSiblings = RELATED_SUBCATEGORIES[origSub];
-  if (Array.isArray(allowedSiblings) && allowedSiblings.includes(candSub)) {
+  const allowedSiblings = RELATED_SUBCATEGORIES[normOrigSub];
+  if (Array.isArray(allowedSiblings) && allowedSiblings.includes(normCandSub)) {
     return 2; // Curated same-usage sibling match
   }
 
-  // Prevent mixing incompatible food sub-domains (e.g. soda <-> mayonnaise, dairy <-> sauce)
+  // Prevent mixing incompatible food sub-domains (e.g. soda <-> mayonnaise, tomato-sauce <-> peanut butter, oil <-> pasta)
   if (origDomain === 'food_drink') {
-    const origFoodSub = getFoodSubDomain(origSub);
-    const candFoodSub = getFoodSubDomain(candSub);
+    const origFoodSub = getFoodSubDomain(normOrigSub);
+    const candFoodSub = getFoodSubDomain(normCandSub);
     if (origFoodSub !== candFoodSub) return 0;
     return 1;
   }
 
-  // Prevent mixing incompatible personal care areas (e.g. oral-care <-> hair-care)
+  // Prevent mixing incompatible personal care areas (e.g. oral-care <-> hair-care, deodorant <-> skincare-face)
   if (origDomain === 'personal_care') {
-    if (GENERIC_SUBCATEGORIES.has(origSub)) {
+    if (GENERIC_SUBCATEGORIES.has(normOrigSub)) {
       return 1;
     }
     return 0;
@@ -652,14 +869,11 @@ function evaluateCandidate(original, origScore, origDomain, origSub, candidate, 
   // Never suggest a 'bad' verdict product as a clean swap
   if (candScore.verdict === 'bad') return null;
 
-  // Do not recommend a swap that introduces high-severity personal alerts the original didn't have
+  // Never recommend a swap that triggers a high-severity personal health alert (e.g. gluten for celiac, dairy for vegan)
   const candHighAlerts = (candScore.profileAlerts || []).filter(
     (a) => a && (a.severity === 'high' || a.severity === 'bad')
   ).length;
-  const origHighAlerts = (origScore.profileAlerts || []).filter(
-    (a) => a && (a.severity === 'high' || a.severity === 'bad')
-  ).length;
-  if (candHighAlerts > origHighAlerts) return null;
+  if (candHighAlerts > 0) return null;
 
   const scoreDelta = candScore.score100 - origScore.score100;
   const betterVerdict = VERDICT_RANK[candScore.verdict] > VERDICT_RANK[origScore.verdict];
@@ -708,13 +922,13 @@ function evaluateCandidate(original, origScore, origDomain, origSub, candidate, 
 
 function sortAndFormatCandidates(candidates, maxResults) {
   const sorted = [...candidates].sort((a, b) => {
-    // 1. Exact subcategory match beats sibling match
-    if (b._matchTier !== a._matchTier) return b._matchTier - a._matchTier;
-
-    // 2. Zero profile alerts beats having alerts
+    // 1. Zero profile alerts always beats having alerts
     const zeroAlertsA = a._profileAlertsCount === 0 ? 1 : 0;
     const zeroAlertsB = b._profileAlertsCount === 0 ? 1 : 0;
     if (zeroAlertsB !== zeroAlertsA) return zeroAlertsB - zeroAlertsA;
+
+    // 2. Exact subcategory match beats sibling match
+    if (b._matchTier !== a._matchTier) return b._matchTier - a._matchTier;
 
     // 3. Fragrance-free bonus for sensitiveSkin users in personal care
     if (b._fragranceFreeBonus !== a._fragranceFreeBonus) {
@@ -882,7 +1096,11 @@ export async function findBetterAlternatives(product, userProfile = null, option
 
   // 3. Lightweight remote fallback ONLY if fewer than maxResults from Verified + Local
   if (allowRemoteFallback && collected.length < limit) {
-    const querySpec = REMOTE_SEARCH_KEYWORDS[origSub];
+    const querySpec =
+      REMOTE_SEARCH_KEYWORDS[origSub] ||
+      (CATEGORY_FALLBACK_SUBCATEGORIES[origScore.category]?.[0]
+        ? REMOTE_SEARCH_KEYWORDS[CATEGORY_FALLBACK_SUBCATEGORIES[origScore.category][0]]
+        : null);
     if (querySpec) {
       const remoteList = await fetchRemoteWithTimeout(
         querySpec.keyword,
@@ -896,10 +1114,21 @@ export async function findBetterAlternatives(product, userProfile = null, option
   return sortAndFormatCandidates(collected, limit);
 }
 
+/**
+ * Alias for `findBetterAlternatives` for callers invoking `SwapService.getSmartSwaps(...)`.
+ */
+export async function getSmartSwaps(product, userProfile = null, options = {}) {
+  return findBetterAlternatives(product, userProfile, options);
+}
+
 const SwapService = {
   inferProductSubCategory,
   getQuickVerifiedSwapsSync,
   findBetterAlternatives,
+  getSmartSwaps,
+  SUBCATEGORY_RULES,
+  CATEGORY_FALLBACK_SUBCATEGORIES,
+  REMOTE_SEARCH_KEYWORDS,
 };
 
 export default SwapService;
