@@ -13,6 +13,7 @@ import { colors, spacing, radii, shadows, typography } from '../styles/theme';
 import { useApp } from '../context/AppContext';
 import ProductService from '../services/ProductService';
 import VerifiedService from '../services/VerifiedService';
+import TelemetryService from '../services/TelemetryService';
 import { computeProductHealthScore } from '../services/HabitService';
 import SwapService from '../services/SwapService';
 import { buildProductShareMessage } from '../utils/compareProducts';
@@ -1142,7 +1143,10 @@ const ProductDetailsScreen = ({ route, navigation }) => {
               <>
                 <PressableScale
                   style={styles.primaryActionBtn}
-                  onPress={handleGoToSearch}
+                  onPress={() => {
+                    TelemetryService.trackNotFoundRecovery('search_by_name');
+                    handleGoToSearch();
+                  }}
                   accessibilityRole="button"
                   accessibilityLabel="Buscar por nombre"
                 >
@@ -1152,7 +1156,10 @@ const ProductDetailsScreen = ({ route, navigation }) => {
 
                 <PressableScale
                   style={styles.secondaryActionBtn}
-                  onPress={handleGoToScanner}
+                  onPress={() => {
+                    TelemetryService.trackNotFoundRecovery('scan_another');
+                    handleGoToScanner();
+                  }}
                   accessibilityRole="button"
                   accessibilityLabel="Escanear otro producto"
                 >
@@ -1162,7 +1169,10 @@ const ProductDetailsScreen = ({ route, navigation }) => {
 
                 <PressableScale
                   style={styles.tertiaryActionBtn}
-                  onPress={loadProduct}
+                  onPress={() => {
+                    TelemetryService.trackNotFoundRecovery('retry');
+                    loadProduct();
+                  }}
                   accessibilityRole="button"
                   accessibilityLabel="Reintentar búsqueda del código"
                 >

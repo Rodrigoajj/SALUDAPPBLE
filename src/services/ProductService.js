@@ -5,6 +5,7 @@ import DailyMedAPI from './api/DailyMedAPI';
 import RateLimitService from './RateLimitService';
 import AIService from './AIService';
 import VerifiedService from './VerifiedService';
+import TelemetryService from './TelemetryService';
 import { normalizeProduct } from '../models/Product';
 
 const CACHE_VERSION = 2;
@@ -275,19 +276,78 @@ class ProductService {
     return evaluated;
   }
 
+  _safeTrack(fn) {
+    try {
+      const result = fn();
+      if (result && typeof result.catch === 'function') {
+        result.catch(() => {});
+      }
+    } catch (_err) {
+      // Telemetry is strictly non-blocking and must never break product lookup
+    }
+  }
+
+  _extractTelemetryProductFlags(product) {
+    const hasIngredients =
+      Array.isArray(product?.details?.ingredients) && product.details.ingredients.length > 0;
+    const nut = product?.details?.nutritionalInfo;
+    const hasNutrition = Boolean(
+      nut &&
+        typeof nut === 'object' &&
+        Object.values(nut).some((val) => val !== null && val !== undefined)
+    );
+    return { hasIngredients, hasNutrition };
+  }
+
+  _getExternalApisForBarcode(cleanBarcode) {
+    const isUsPharma = isLikelyUsPharmaBarcode(cleanBarcode);
+    const isHyphenatedNdc = isExplicitNdcFormat(cleanBarcode);
+
+    // DailyMed / OpenFDA only index US NDC/UPC pharmacy codes — skip them on Chilean (780...)
+    // and other non-US barcodes so we never waste sequential network round-trips.
+    return isHyphenatedNdc
+      ? [{ name: 'DailyMed', api: DailyMedAPI }]
+      : [
+          { name: 'OpenFoodFacts', api: OpenFoodFactsAPI },
+          { name: 'OpenBeautyFacts', api: OpenBeautyFactsAPI },
+          ...(isUsPharma ? [{ name: 'DailyMed', api: DailyMedAPI }] : []),
+        ];
+  }
+
   async getProductByBarcode(barcode, userProfile = null) {
     const cleanBarcode = String(barcode || '').trim();
     if (!cleanBarcode) return null;
+
+    const startedAt = Date.now();
 
     // 1. Direct lookup for internal SaludAppble Verified IDs
     if (cleanBarcode.startsWith('verified_')) {
       const verifiedMatch = this.findVerifiedLocal(cleanBarcode);
       if (verifiedMatch) {
-        return this.evaluateWithProfile(
+        const evaluated = await this.evaluateWithProfile(
           { ...verifiedMatch, source: verifiedMatch.source || 'SaludAppble Verified' },
           userProfile
         );
+        const flags = this._extractTelemetryProductFlags(evaluated);
+        this._safeTrack(() =>
+          TelemetryService.trackScanHit({
+            source: 'Verified',
+            category: evaluated?.category,
+            barcode: cleanBarcode,
+            latencyMs: Date.now() - startedAt,
+            hasIngredients: flags.hasIngredients,
+            hasNutrition: flags.hasNutrition,
+          })
+        );
+        return evaluated;
       }
+      this._safeTrack(() =>
+        TelemetryService.trackScanNotFound({
+          barcode: cleanBarcode,
+          latencyMs: Date.now() - startedAt,
+          apisChecked: ['Verified'],
+        })
+      );
       return null;
     }
 
@@ -305,10 +365,22 @@ class ProductService {
         healthAssessment: await AIService.evaluateProduct(normalizedLocal, userProfile),
       };
       await this.addToHistory(evaluatedLocal);
+      const flags = this._extractTelemetryProductFlags(evaluatedLocal);
+      this._safeTrack(() =>
+        TelemetryService.trackScanHit({
+          source: 'Cache',
+          category: evaluatedLocal?.category,
+          barcode: cleanBarcode,
+          latencyMs: Date.now() - startedAt,
+          hasIngredients: flags.hasIngredients,
+          hasNutrition: flags.hasNutrition,
+        })
+      );
       return evaluatedLocal;
     }
 
     // 3. Query external APIs
+    const apisChecked = this._getExternalApisForBarcode(cleanBarcode).map((entry) => entry.name);
     let apiProduct = null;
     let apiNetworkError = null;
 
@@ -325,6 +397,17 @@ class ProductService {
       normalized.healthAssessment = await AIService.evaluateProduct(normalized, userProfile);
       await this.saveProduct(normalized);
       await this.addToHistory(normalized);
+      const flags = this._extractTelemetryProductFlags(normalized);
+      this._safeTrack(() =>
+        TelemetryService.trackScanHit({
+          source: apiProduct.source || normalized.source,
+          category: normalized?.category,
+          barcode: cleanBarcode,
+          latencyMs: Date.now() - startedAt,
+          hasIngredients: flags.hasIngredients,
+          hasNutrition: flags.hasNutrition,
+        })
+      );
       return normalized;
     }
 
@@ -336,23 +419,59 @@ class ProductService {
         healthAssessment: await AIService.evaluateProduct(normalizedLocal, userProfile),
       };
       await this.addToHistory(evaluatedLocal);
+      const flags = this._extractTelemetryProductFlags(evaluatedLocal);
+      this._safeTrack(() =>
+        TelemetryService.trackScanHit({
+          source: 'Cache',
+          category: evaluatedLocal?.category,
+          barcode: cleanBarcode,
+          latencyMs: Date.now() - startedAt,
+          hasIngredients: flags.hasIngredients,
+          hasNutrition: flags.hasNutrition,
+        })
+      );
       return evaluatedLocal;
     }
 
     // 5. Fallback to curated SaludAppble Verified catalog by real barcode (works offline too)
     const verifiedByBarcode = this.findVerifiedLocal(cleanBarcode);
     if (verifiedByBarcode) {
-      return this.evaluateWithProfile(
+      const evaluated = await this.evaluateWithProfile(
         { ...verifiedByBarcode, source: verifiedByBarcode.source || 'SaludAppble Verified' },
         userProfile
       );
+      const flags = this._extractTelemetryProductFlags(evaluated);
+      this._safeTrack(() =>
+        TelemetryService.trackScanHit({
+          source: 'Verified',
+          category: evaluated?.category,
+          barcode: cleanBarcode,
+          latencyMs: Date.now() - startedAt,
+          hasIngredients: flags.hasIngredients,
+          hasNutrition: flags.hasNutrition,
+        })
+      );
+      return evaluated;
     }
 
     // 6. Distinguish network failure vs legitimate product-not-found
     if (apiNetworkError) {
+      this._safeTrack(() =>
+        TelemetryService.trackScanNetworkError({
+          barcode: cleanBarcode,
+          latencyMs: Date.now() - startedAt,
+        })
+      );
       throw apiNetworkError;
     }
 
+    this._safeTrack(() =>
+      TelemetryService.trackScanNotFound({
+        barcode: cleanBarcode,
+        latencyMs: Date.now() - startedAt,
+        apisChecked,
+      })
+    );
     return null;
   }
 
@@ -364,18 +483,7 @@ class ProductService {
     const cleanBarcode = String(barcode || '').trim();
     if (!cleanBarcode) return null;
 
-    const isUsPharma = isLikelyUsPharmaBarcode(cleanBarcode);
-    const isHyphenatedNdc = isExplicitNdcFormat(cleanBarcode);
-
-    // DailyMed / OpenFDA only index US NDC/UPC pharmacy codes — skip them on Chilean (780...)
-    // and other non-US barcodes so we never waste sequential network round-trips.
-    const apis = isHyphenatedNdc
-      ? [{ name: 'DailyMed', api: DailyMedAPI }]
-      : [
-          { name: 'OpenFoodFacts', api: OpenFoodFactsAPI },
-          { name: 'OpenBeautyFacts', api: OpenBeautyFactsAPI },
-          ...(isUsPharma ? [{ name: 'DailyMed', api: DailyMedAPI }] : []),
-        ];
+    const apis = this._getExternalApisForBarcode(cleanBarcode);
 
     let networkErrorCount = 0;
     let successfulResponses = 0;
@@ -407,7 +515,7 @@ class ProductService {
             successfulResponses++;
             if (product && !settled) {
               settled = true;
-              resolve(product);
+              resolve(product.source ? product : { ...product, source: name });
               return;
             }
           } catch (error) {
@@ -613,6 +721,12 @@ class ProductService {
     const searchCacheKey = `${filter}::${normQuery || cleanQuery.toLowerCase()}`;
     const cachedSearch = this._getTimedCache(this.searchCache, searchCacheKey);
     if (cachedSearch !== null) {
+      this._safeTrack(() =>
+        TelemetryService.trackSearch({
+          category: filter,
+          resultCount: cachedSearch.length,
+        })
+      );
       return cachedSearch.slice();
     }
 
@@ -758,6 +872,13 @@ class ProductService {
     if (remoteNetworkErrors === 0) {
       this._setTimedCache(this.searchCache, searchCacheKey, ranked);
     }
+
+    this._safeTrack(() =>
+      TelemetryService.trackSearch({
+        category: filter,
+        resultCount: ranked.length,
+      })
+    );
 
     return ranked.slice();
   }

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -9,6 +9,7 @@ import {
   Switch,
   Platform,
   ActivityIndicator,
+  Share,
 } from 'react-native';
 import Constants from 'expo-constants';
 import { Feather } from '@expo/vector-icons';
@@ -16,6 +17,7 @@ import { colors, spacing, radii, shadows, typography } from '../styles/theme';
 import { useApp } from '../context/AppContext';
 import { PROFILE_OPTIONS } from '../services/ProfileService';
 import RevenueCatService from '../services/RevenueCatService';
+import TelemetryService from '../services/TelemetryService';
 import { useResponsive, PressableScale } from '../utils/responsive';
 
 const SHORT_PROFILE_LABELS = {
@@ -54,7 +56,103 @@ const SettingsScreen = ({ navigation }) => {
   const [actionLoading, setActionLoading] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [devToggleBusy, setDevToggleBusy] = useState(false);
+  const [coverageSummary, setCoverageSummary] = useState(null);
+  const [resettingCoverage, setResettingCoverage] = useState(false);
   const isStoreConfigured = Boolean(RevenueCatService.isStoreConfigured);
+  const isSentryConfigured = Boolean(TelemetryService.isSentryConfigured);
+  const isAnalyticsConfigured = Boolean(TelemetryService.isAnalyticsConfigured);
+
+  const refreshCoverageSummary = useCallback(async () => {
+    try {
+      const next = await TelemetryService.getCoverageSummary();
+      setCoverageSummary(next);
+    } catch (_err) {
+      // Keep previous summary
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshCoverageSummary();
+    const unsubscribeSummary = TelemetryService.addSummaryListener((next) => {
+      setCoverageSummary(next);
+    });
+    const unsubscribeFocus =
+      navigation && typeof navigation.addListener === 'function'
+        ? navigation.addListener('focus', refreshCoverageSummary)
+        : null;
+
+    return () => {
+      unsubscribeSummary();
+      if (typeof unsubscribeFocus === 'function') {
+        unsubscribeFocus();
+      }
+    };
+  }, [navigation, refreshCoverageSummary]);
+
+  const handleShareCoverageReport = async () => {
+    try {
+      const fresh = await TelemetryService.getCoverageSummary();
+      setCoverageSummary(fresh);
+      const report = TelemetryService.formatCoverageReport(fresh);
+
+      if (Platform.OS === 'web') {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(report);
+          showFeedback('Reporte copiado', 'El reporte de cobertura local se copió al portapapeles.');
+        } else {
+          showFeedback('Reporte de cobertura', report);
+        }
+        return;
+      }
+
+      await Share.share({
+        title: 'Reporte de cobertura SaludAppble',
+        message: report,
+      });
+    } catch (_err) {
+      // Share dismissed or unavailable
+    }
+  };
+
+  const performResetCoverage = async () => {
+    if (resettingCoverage) return;
+    setResettingCoverage(true);
+    try {
+      const cleared = await TelemetryService.resetCoverageSummary();
+      setCoverageSummary(cleared);
+    } catch (_err) {
+      showFeedback('Error', 'No se pudieron reiniciar los contadores locales.');
+    } finally {
+      setResettingCoverage(false);
+    }
+  };
+
+  const handleResetCoverage = () => {
+    if (resettingCoverage) return;
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && window.confirm) {
+      if (
+        window.confirm(
+          '¿Reiniciar los contadores locales de cobertura y la lista de códigos no encontrados?'
+        )
+      ) {
+        performResetCoverage();
+      }
+      return;
+    }
+
+    Alert.alert(
+      'Reiniciar contadores',
+      'Se borrarán los contadores locales de cobertura y los códigos no encontrados registrados en este dispositivo.',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Reiniciar',
+          style: 'destructive',
+          onPress: performResetCoverage,
+        },
+      ]
+    );
+  };
 
   const appVersion = Constants.expoConfig?.version || '1.0.0';
   const buildNumber =
@@ -463,6 +561,144 @@ const SettingsScreen = ({ navigation }) => {
         </View>
       </View>
 
+      {/* Cobertura de escaneo (local) — Diagnóstico de pruebas de campo */}
+      <View style={styles.sectionBlock}>
+        <View style={styles.sectionHeaderRow}>
+          <Text style={[styles.sectionHeading, styles.sectionHeadingInline]}>
+            Cobertura de escaneo (local)
+          </Text>
+          <View style={styles.activeBadge}>
+            <Text style={styles.activeBadgeText}>
+              {coverageSummary?.totalScans || 0}{' '}
+              {(coverageSummary?.totalScans || 0) === 1 ? 'escaneo' : 'escaneos'}
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.coverageCard}>
+          <View style={styles.coverageGrid}>
+            <View style={styles.coverageStatBox}>
+              <Text style={styles.coverageStatLabel}>Aciertos</Text>
+              <Text style={[styles.coverageStatValue, styles.coverageStatValueHit]}>
+                {coverageSummary?.scanHit ?? 0}
+              </Text>
+            </View>
+            <View style={styles.coverageStatBox}>
+              <Text style={styles.coverageStatLabel}>No encontrados</Text>
+              <Text style={styles.coverageStatValue}>
+                {coverageSummary?.scanNotFound ?? 0}
+              </Text>
+            </View>
+            <View style={styles.coverageStatBox}>
+              <Text style={styles.coverageStatLabel}>Cobertura total</Text>
+              <Text style={styles.coverageStatValue}>
+                {(coverageSummary?.totalScans || 0) > 0
+                  ? `${coverageSummary.hitRatePct}%`
+                  : '—'}
+              </Text>
+            </View>
+            <View style={styles.coverageStatBox}>
+              <Text style={styles.coverageStatLabel}>Chile 780</Text>
+              <Text style={styles.coverageStatValue}>
+                {(coverageSummary?.chilean780Total || 0) > 0
+                  ? `${coverageSummary.chilean780HitRatePct}%`
+                  : '—'}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.coverageMetaRow}>
+            <View style={styles.coverageMissingRow}>
+              <Feather name="bar-chart-2" size={14} color={colors.text.secondary} />
+              <Text style={styles.coverageMetaText}>
+                Códigos 780 faltantes:{' '}
+                <Text style={styles.coverageMetaStrong}>
+                  {coverageSummary?.missing780Count ?? 0}
+                </Text>
+              </Text>
+            </View>
+
+            <View style={styles.coverageBadgesRow}>
+              <View
+                style={[
+                  styles.telemetryPill,
+                  isSentryConfigured && styles.telemetryPillActive,
+                ]}
+              >
+                <View
+                  style={[
+                    styles.telemetryDot,
+                    isSentryConfigured && styles.telemetryDotActive,
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.telemetryPillText,
+                    isSentryConfigured && styles.telemetryPillTextActive,
+                  ]}
+                >
+                  Sentry: {isSentryConfigured ? 'Activo' : 'Local'}
+                </Text>
+              </View>
+
+              <View
+                style={[
+                  styles.telemetryPill,
+                  isAnalyticsConfigured && styles.telemetryPillActive,
+                ]}
+              >
+                <View
+                  style={[
+                    styles.telemetryDot,
+                    isAnalyticsConfigured && styles.telemetryDotActive,
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.telemetryPillText,
+                    isAnalyticsConfigured && styles.telemetryPillTextActive,
+                  ]}
+                >
+                  PostHog: {isAnalyticsConfigured ? 'Activo' : 'Local'}
+                </Text>
+              </View>
+            </View>
+          </View>
+
+          <View style={styles.coverageActionsRow}>
+            <PressableScale
+              style={styles.coveragePrimaryBtn}
+              onPress={handleShareCoverageReport}
+              scaleTo={0.97}
+              accessibilityRole="button"
+              accessibilityLabel="Copiar o compartir reporte de cobertura"
+            >
+              <Feather name="share-2" size={14} color={colors.white} />
+              <Text style={styles.coveragePrimaryBtnText} numberOfLines={1}>
+                Copiar/Compartir reporte
+              </Text>
+            </PressableScale>
+
+            <PressableScale
+              style={[
+                styles.coverageResetBtn,
+                resettingCoverage && styles.btnDisabled,
+              ]}
+              onPress={handleResetCoverage}
+              disabled={resettingCoverage}
+              scaleTo={0.97}
+              accessibilityRole="button"
+              accessibilityLabel="Reiniciar contadores de cobertura"
+            >
+              <Feather name="rotate-ccw" size={14} color={colors.text.secondary} />
+              <Text style={styles.coverageResetBtnText} numberOfLines={1}>
+                Reiniciar contadores
+              </Text>
+            </PressableScale>
+          </View>
+        </View>
+      </View>
+
       {/* Legal */}
       <View style={styles.sectionBlock}>
         <Text style={styles.sectionHeading}>Legal</Text>
@@ -833,6 +1069,128 @@ const styles = StyleSheet.create({
   profileCheckDotActive: {
     backgroundColor: colors.primary,
     borderColor: colors.primary,
+  },
+  // Coverage Diagnostic Card
+  coverageCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    padding: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    ...shadows.sm,
+  },
+  coverageGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: spacing.sm + 4,
+  },
+  coverageStatBox: {
+    width: '48.5%',
+    backgroundColor: colors.surfaceAlt,
+    borderRadius: radii.md,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
+  coverageStatLabel: {
+    ...typography.micro,
+    color: colors.text.secondary,
+    marginBottom: 2,
+  },
+  coverageStatValue: {
+    ...typography.h3,
+    color: colors.text.primary,
+    fontSize: 19,
+  },
+  coverageStatValueHit: {
+    color: colors.primaryDark,
+  },
+  coverageMetaRow: {
+    gap: 8,
+    paddingTop: spacing.xs,
+    paddingBottom: spacing.sm + 4,
+    borderTopWidth: 1,
+    borderTopColor: colors.borderLight,
+  },
+  coverageMissingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  coverageMetaText: {
+    ...typography.caption,
+    color: colors.text.secondary,
+  },
+  coverageMetaStrong: {
+    color: colors.text.primary,
+    fontWeight: '700',
+  },
+  coverageBadgesRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  telemetryPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: colors.surfaceAlt,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: radii.full,
+  },
+  telemetryPillActive: {
+    backgroundColor: colors.primarySoft,
+  },
+  telemetryDot: {
+    width: 6,
+    height: 6,
+    borderRadius: radii.full,
+    backgroundColor: colors.text.light,
+  },
+  telemetryDotActive: {
+    backgroundColor: colors.primary,
+  },
+  telemetryPillText: {
+    ...typography.micro,
+    color: colors.text.secondary,
+  },
+  telemetryPillTextActive: {
+    color: colors.primaryDark,
+  },
+  coverageActionsRow: {
+    gap: 8,
+  },
+  coveragePrimaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.primary,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: radii.md,
+    gap: 7,
+  },
+  coveragePrimaryBtnText: {
+    ...typography.caption,
+    color: colors.white,
+    fontWeight: '700',
+  },
+  coverageResetBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surfaceAlt,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    borderRadius: radii.md,
+    gap: 7,
+  },
+  coverageResetBtnText: {
+    ...typography.caption,
+    color: colors.text.secondary,
+    fontWeight: '700',
   },
   // Link rows
   cardGroup: {

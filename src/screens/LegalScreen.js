@@ -97,8 +97,13 @@ const LegalScreen = ({ route }) => {
       )}
 
       {renderSection(
-        '5. Control, derechos ARCO y eliminación de datos',
-        'En concordancia con la Ley N.º 21.719, mantienes control directo sobre tu información en el dispositivo: puedes eliminar tu historial completo o elementos individuales desde la pestaña Historial, limpiar búsquedas recientes desde Buscar y modificar o desactivar tu Perfil de Salud en Ajustes en cualquier momento. Al desinstalar SaludAppble, todos los datos almacenados localmente en el dispositivo se eliminan de forma permanente.'
+        '5. Telemetría técnica anónima y cobertura de escaneo (opcional)',
+        'Cuando se habilita mediante configuración de despliegue, SaludAppble puede enviar telemetría técnica estrictamente anónima para mejorar la estabilidad y la cobertura de productos chilenos: reportes de fallos técnicos (stacktrace, plataforma y versión de la app) mediante Sentry, y eventos agregados de cobertura de escaneo (scan_hit, scan_not_found, scan_network_error y búsquedas sin texto personal) mediante PostHog, asociados únicamente a un identificador local aleatorio y reiniciable. En cumplimiento estricto de la Ley N.º 21.719, ningún identificador personal (nombre, correo, teléfono ni IP) ni ningún dato de tu Perfil de Salud (diabetes, hipertensión, celiaquía, intolerancias, embarazo u otras preferencias) sale jamás de tu dispositivo; todo envío técnico es depurado automáticamente antes de transmitirse. Si estos servicios no están configurados, no se realiza ningún envío remoto y las métricas permanecen 100% locales en tu equipo.'
+      )}
+
+      {renderSection(
+        '6. Control, derechos ARCO y eliminación de datos',
+        'En concordancia con la Ley N.º 21.719, mantienes control directo sobre tu información en el dispositivo: puedes eliminar tu historial completo o elementos individuales desde la pestaña Historial, limpiar búsquedas recientes desde Buscar, reiniciar los contadores locales de cobertura y modificar o desactivar tu Perfil de Salud en Ajustes en cualquier momento. Al desinstalar SaludAppble, todos los datos almacenados localmente en el dispositivo se eliminan de forma permanente.'
       )}
 
       <View style={styles.linkCard}>

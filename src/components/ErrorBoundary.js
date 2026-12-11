@@ -2,6 +2,7 @@ import React from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { colors, radii, shadows, spacing, typography } from '../styles/theme';
+import TelemetryService from '../services/TelemetryService';
 
 const IS_DEV =
   typeof __DEV__ !== 'undefined' ? __DEV__ : process.env.NODE_ENV !== 'production';
@@ -31,6 +32,14 @@ class ErrorBoundary extends React.Component {
   componentDidCatch(error, errorInfo) {
     if (IS_DEV) {
       console.error('[ErrorBoundary] Uncaught render error:', error, errorInfo);
+    }
+    try {
+      TelemetryService.captureException(error, {
+        boundary: 'RootErrorBoundary',
+        componentStack: errorInfo?.componentStack,
+      });
+    } catch (_telemetryError) {
+      // Never allow telemetry errors to disrupt crash recovery UI
     }
   }
 
