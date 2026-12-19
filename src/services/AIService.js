@@ -2496,7 +2496,221 @@ class AIService {
     }
 
     /**
-     * Generates a comprehensive structured analysis (optional cloud backend proxy with 12s timeout,
+     * Calls Google Gemini Developer API directly when `EXPO_PUBLIC_GEMINI_API_KEY` is configured
+     * (intended for local/internal preview builds when no `EXPO_PUBLIC_AI_API_URL` backend proxy is set).
+     * Preserves deterministic local MINSAL Ley 20.606 seals, alerts, facts, and verified alternatives.
+     */
+    async tryGeminiDirectAnalysis(
+        product,
+        userProfile,
+        localSeals,
+        localPersonalAlerts,
+        verifiedData,
+        alternatives,
+        criticalIngredients,
+        meta
+    ) {
+        const apiKey =
+            typeof process !== 'undefined' && process.env && typeof process.env.EXPO_PUBLIC_GEMINI_API_KEY === 'string'
+                ? process.env.EXPO_PUBLIC_GEMINI_API_KEY.trim()
+                : '';
+
+        if (!apiKey) {
+            return null;
+        }
+
+        const rawModel =
+            typeof process !== 'undefined' && process.env && typeof process.env.EXPO_PUBLIC_GEMINI_MODEL === 'string'
+                ? process.env.EXPO_PUBLIC_GEMINI_MODEL.trim()
+                : '';
+        const model = rawModel || 'gemini-3.5-flash-lite';
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+        const { category, subCategory, strictness, focus, pro, baselineFacts } = meta;
+        const ingredients = (product.details?.ingredients || product.ingredients || []).slice(0, 45);
+        const nutrition = product.details?.nutritionalInfo || product.nutritionalInfo || null;
+        const activeFlags = userProfile && typeof userProfile === 'object'
+            ? Object.entries(userProfile)
+                .filter(([, enabled]) => Boolean(enabled))
+                .map(([key]) => key)
+            : [];
+
+        const contextPayload = {
+            producto: {
+                nombre: product.name || 'Producto',
+                marca: product.brand || '',
+                categoria: category,
+                subcategoria: subCategory,
+                cantidad: product.quantity || '',
+                novaGroup: product.novaGroup || null,
+                verificadoSaludAppble: Boolean(verifiedData),
+                ingredientes: ingredients,
+                nutricionPor100: nutrition,
+            },
+            evaluacionLocalConfirmada: {
+                sellosMINSAL: localSeals.map((s) => s.label),
+                ingredientesCriticos: criticalIngredients.slice(0, 12),
+                perfilActivoAnonimo: activeFlags,
+                alertasPerfil: localPersonalAlerts.slice(0, 5).map((a) => ({
+                    titulo: a.title,
+                    severidad: a.severity,
+                    detalle: a.detail,
+                })),
+            },
+        };
+
+        const prompt = [
+            'Eres el analista informativo de ingredientes de SaludAppble para consumidores en Chile.',
+            'Analiza el producto entregado en JSON y responde SOLO con un objeto JSON válido (sin markdown ni texto extra).',
+            'Reglas estrictas:',
+            '- Escribe en español natural y claro para Chile. Sé directo, útil y práctico.',
+            '- Es estrictamente informativo: NUNCA uses la palabra "diagnóstico" ni des prescripciones médicas.',
+            '- Respeta exactamente los sellos MINSAL y alertas confirmadas del contexto; no inventes sellos ni marcas.',
+            '- Si el producto es alimento/bebida, explica en lenguaje simple lo que el envase no muestra a simple vista (edulcorantes, aditivos, azúcares añadidos, grasas, procesamiento). Si es cosmético/higiene, explica irritantes o ingredientes beneficiosos del INCI.',
+            '- Usa únicamente estos iconos Feather en sections: "shield", "alert-triangle", "alert-circle", "check-circle", "info", "activity".',
+            '- Usa únicamente estos tipos en sections: "success", "warning", "bad", "info".',
+            '- verdict.status debe ser "verified" (solo si verificadoSaludAppble es true), "bad" o "regular".',
+            '- verdict.label debe ser uno de: "VERIFICADO", "RECOMENDADO", "ACEPTABLE", "REVISIÓN RECOMENDADA".',
+            'Estructura JSON obligatoria:',
+            '{',
+            '  "title": "Evaluación informativa breve del producto",',
+            '  "focus": "Enfoque principal (2-4 palabras)",',
+            '  "humanExplanation": "Resumen claro y humano en 2 a 3 frases sobre si conviene o qué vigilar.",',
+            '  "sections": [',
+            '    { "title": "Título breve", "icon": "info", "type": "info", "content": "Explicación concreta en 1-3 frases." }',
+            '  ],',
+            '  "verdict": { "label": "ACEPTABLE", "status": "regular" },',
+            '  "professionalAdvice": { "specialist": "' + pro + '", "message": "Nota orientativa breve recomendando verificar la etiqueta física y consultar a un ' + pro + ' si hay condiciones específicas." }',
+            '}',
+            'Datos del producto:',
+            JSON.stringify(contextPayload),
+        ].join('\n');
+
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 15000) : null;
+
+        try {
+            const response = await fetch(endpoint, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    'x-goog-api-key': apiKey,
+                },
+                body: JSON.stringify({
+                    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                    generationConfig: {
+                        responseMimeType: 'application/json',
+                        temperature: 0.3,
+                        maxOutputTokens: 1200,
+                    },
+                }),
+                ...(controller ? { signal: controller.signal } : {}),
+            });
+
+            if (!response.ok) return null;
+
+            const rawResponse = await response.json();
+            const rawText = rawResponse?.candidates?.[0]?.content?.parts
+                ?.map((part) => (typeof part?.text === 'string' ? part.text : ''))
+                .join('')
+                .trim();
+
+            if (!rawText) return null;
+
+            const cleanedJson = rawText
+                .replace(/^```json\s*/i, '')
+                .replace(/^```\s*/i, '')
+                .replace(/\s*```$/i, '')
+                .trim();
+
+            const parsed = JSON.parse(cleanedJson);
+            const allowedIcons = new Set(['shield', 'alert-triangle', 'alert-circle', 'check-circle', 'info', 'activity']);
+            const allowedTypes = new Set(['success', 'warning', 'bad', 'info']);
+            const allowedStatuses = new Set(['verified', 'bad', 'regular']);
+
+            const sanitizedSections = Array.isArray(parsed?.sections)
+                ? parsed.sections
+                    .filter((s) => s && typeof s.title === 'string' && typeof s.content === 'string' && s.title.trim() && s.content.trim())
+                    .slice(0, 4)
+                    .map((s) => ({
+                        title: s.title.trim(),
+                        icon: allowedIcons.has(s.icon) ? s.icon : 'info',
+                        type: allowedTypes.has(s.type) ? s.type : 'info',
+                        content: s.content.trim().replace(/diagn[oó]stic[oa]s?/gi, 'evaluación informativa'),
+                    }))
+                : [];
+
+            const rawStatus = allowedStatuses.has(parsed?.verdict?.status) ? parsed.verdict.status : 'regular';
+            const finalStatus = verifiedData ? 'verified' : rawStatus === 'verified' ? 'regular' : rawStatus;
+            const finalLabel = verifiedData
+                ? 'VERIFICADO'
+                : typeof parsed?.verdict?.label === 'string' && parsed.verdict.label.trim()
+                    ? parsed.verdict.label.trim().toUpperCase()
+                    : finalStatus === 'bad'
+                        ? 'REVISIÓN RECOMENDADA'
+                        : 'ACEPTABLE';
+
+            const candidate = {
+                title: typeof parsed?.title === 'string' && parsed.title.trim()
+                    ? parsed.title.trim().replace(/diagn[oó]stic[oa]s?/gi, 'evaluación informativa')
+                    : `Evaluación informativa: ${product.name}`,
+                category: subCategory,
+                focus: typeof parsed?.focus === 'string' && parsed.focus.trim() ? parsed.focus.trim() : focus,
+                strictness,
+                sections: sanitizedSections,
+                facts: Array.isArray(baselineFacts) ? baselineFacts : [],
+                humanExplanation: typeof parsed?.humanExplanation === 'string'
+                    ? parsed.humanExplanation.trim().replace(/diagn[oó]stic[oa]s?/gi, 'evaluación informativa')
+                    : '',
+                professionalAdvice: {
+                    specialist:
+                        typeof parsed?.professionalAdvice?.specialist === 'string' &&
+                        parsed.professionalAdvice.specialist.trim()
+                            ? parsed.professionalAdvice.specialist.trim()
+                            : pro,
+                    message:
+                        typeof parsed?.professionalAdvice?.message === 'string' &&
+                        parsed.professionalAdvice.message.trim()
+                            ? parsed.professionalAdvice.message
+                                  .trim()
+                                  .replace(/diagn[oó]stic[oa]s?/gi, 'evaluación informativa')
+                            : `Análisis orientativo asistido por IA para '${subCategory}'. Verifica siempre la etiqueta física y consulta con un ${pro} ante condiciones específicas.`,
+                },
+                verdict: {
+                    label: finalLabel,
+                    status: finalStatus,
+                },
+                isVerified: !!verifiedData,
+                alternatives,
+                criticalIngredients,
+                seals: localSeals,
+                personalAlerts: localPersonalAlerts,
+                isCloudAI: true,
+                analysisEngine: 'cloud_ai',
+                analysisSource: 'cloud_ai',
+                aiProvider: 'gemini',
+                aiModel: model,
+                timestamp: new Date().toISOString(),
+            };
+
+            if (!this.validateCloudAnalysisSchema(candidate)) {
+                return null;
+            }
+
+            return candidate;
+        } catch (err) {
+            if (typeof __DEV__ !== 'undefined' && __DEV__) {
+                console.warn('[AIService] Gemini API unavailable, falling back to local engine:', err?.message || err);
+            }
+            return null;
+        } finally {
+            if (timeoutId) clearTimeout(timeoutId);
+        }
+    }
+
+    /**
+     * Generates a comprehensive structured analysis (optional cloud backend proxy or Gemini API,
      * falling back cleanly to the deterministic SaludAppble local engine).
      * @param {Object} product
      * @param {Object | null} [userProfile=null]
@@ -2548,7 +2762,36 @@ class AIService {
             alternatives = VerifiedService.getAlternatives(category, subCategory);
         }
 
-        // Try optional external AI backend proxy first (if EXPO_PUBLIC_AI_API_URL is configured)
+        // Pre-build deterministic interactive facts table shared across cloud & local engines
+        const baselineFacts = [];
+        if (verifiedData) {
+            baselineFacts.push({ label: 'SaludAppble Verified', value: 'SÍ' });
+        }
+        if (isClean) {
+            baselineFacts.push({ label: 'Clean Label', value: 'Sí' });
+        } else if (hasIngredients) {
+            baselineFacts.push({ label: 'Aditivos Críticos', value: `${processedItems.length} Detectados` });
+        } else {
+            baselineFacts.push({ label: 'Ingredientes', value: 'No declarados' });
+        }
+        if (category === 'alimento' || category === 'bebida') {
+            baselineFacts.push({
+                label: 'Sellos MINSAL',
+                value: seals.length > 0 ? `${seals.length} Sello${seals.length > 1 ? 's' : ''}` : 'Sin sellos',
+            });
+        }
+        if (personalAlerts.length > 0) {
+            baselineFacts.push({
+                label: 'Alertas de Perfil',
+                value: `${personalAlerts.length} Activa${personalAlerts.length > 1 ? 's' : ''}`,
+            });
+        }
+        if (strictness >= 5) {
+            baselineFacts.push({ label: 'Exigencia', value: 'Máxima' });
+        }
+        baselineFacts.push({ label: 'Categoría', value: subCategory.toUpperCase() });
+
+        // Priority 1: Optional external AI backend proxy (EXPO_PUBLIC_AI_API_URL)
         const cloudResult = await this.tryCloudAnalysis(
             product,
             userProfile,
@@ -2562,9 +2805,24 @@ class AIService {
             return cloudResult;
         }
 
-        // Deterministic Local Engine
+        // Priority 2: Direct Google Gemini API (EXPO_PUBLIC_GEMINI_API_KEY, for local/internal preview builds)
+        const geminiResult = await this.tryGeminiDirectAnalysis(
+            product,
+            userProfile,
+            seals,
+            personalAlerts,
+            verifiedData,
+            alternatives,
+            processedItems,
+            { category, subCategory, strictness, focus, pro, baselineFacts }
+        );
+        if (geminiResult) {
+            return geminiResult;
+        }
+
+        // Priority 3: Deterministic Local Engine
         const sections = [];
-        const facts = [];
+        const facts = [...baselineFacts];
 
         if (verifiedData) {
             const verifiedMsg = VerifiedService.getVerifiedMessage(verifiedData);
@@ -2633,34 +2891,7 @@ class AIService {
             content: perspective,
         });
 
-        // Facts Table (preserving exact interactive keys expected by AIAnalysisTab)
-        if (verifiedData) {
-            facts.push({ label: 'SaludAppble Verified', value: 'SÍ' });
-        }
-        if (isClean) {
-            facts.push({ label: 'Clean Label', value: 'Sí' });
-        } else if (hasIngredients) {
-            facts.push({ label: 'Aditivos Críticos', value: `${processedItems.length} Detectados` });
-        } else {
-            facts.push({ label: 'Ingredientes', value: 'No declarados' });
-        }
-
-        if (category === 'alimento' || category === 'bebida') {
-            facts.push({
-                label: 'Sellos MINSAL',
-                value: seals.length > 0 ? `${seals.length} Sello${seals.length > 1 ? 's' : ''}` : 'Sin sellos',
-            });
-        }
-        if (personalAlerts.length > 0) {
-            facts.push({
-                label: 'Alertas de Perfil',
-                value: `${personalAlerts.length} Activa${personalAlerts.length > 1 ? 's' : ''}`,
-            });
-        }
-        if (strictness >= 5) {
-            facts.push({ label: 'Exigencia', value: 'Máxima' });
-        }
-        facts.push({ label: 'Categoría', value: subCategory.toUpperCase() });
+        // Facts Table already pre-built in baselineFacts above
 
         // Human Explanation
         let humanExplanation;

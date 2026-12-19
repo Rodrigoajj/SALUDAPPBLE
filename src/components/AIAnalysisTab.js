@@ -445,7 +445,8 @@ const AIAnalysisTab = ({ product }) => {
       : Boolean(RevenueCatService?.Purchases)) &&
       Boolean(primaryOffering)
   );
-  const shouldGateCloudReport = isCloudAI && !isPremium;
+  // Only gate cloud AI reports behind Pro when native store billing is actually configured
+  const shouldGateCloudReport = isCloudAI && !isPremium && isBillingAvailable;
 
   const categoryLabel = CATEGORY_LABELS[product?.category] || 'Producto';
   const criticalList = Array.isArray(analysis?.criticalIngredients)
