@@ -11,6 +11,10 @@ yarn-error.*
 # Android/iOS builds
 android/
 ios/
+*.ipa
+*.ipa.enc
+*.apk
+*.aab
 
 # Custom logs and test outputs
 output*.log

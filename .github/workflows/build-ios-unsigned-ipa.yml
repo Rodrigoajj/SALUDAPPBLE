@@ -1,0 +1,119 @@
+name: Build iOS Unsigned Preview IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    env:
+      CI: '1'
+      EXPO_PUBLIC_GEMINI_API_KEY: ${{ secrets.EXPO_PUBLIC_GEMINI_API_KEY }}
+      EXPO_PUBLIC_GEMINI_MODEL: ${{ secrets.EXPO_PUBLIC_GEMINI_MODEL }}
+      EXPO_PUBLIC_AI_API_URL: ${{ secrets.EXPO_PUBLIC_AI_API_URL }}
+      EXPO_PUBLIC_SENTRY_DSN: ${{ secrets.EXPO_PUBLIC_SENTRY_DSN }}
+      EXPO_PUBLIC_POSTHOG_KEY: ${{ secrets.EXPO_PUBLIC_POSTHOG_KEY }}
+      EXPO_PUBLIC_POSTHOG_HOST: ${{ secrets.EXPO_PUBLIC_POSTHOG_HOST }}
+      EXPO_PUBLIC_RC_APPLE_KEY: ${{ secrets.EXPO_PUBLIC_RC_APPLE_KEY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Show Xcode & Ruby environment
+        run: |
+          xcodebuild -version
+          ruby --version
+          pod --version || true
+
+      - name: Install JavaScript dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Run TypeScript check
+        run: npm run ts:check
+
+      - name: Prebuild native iOS project
+        run: npx expo prebuild --platform ios --clean --no-install --non-interactive
+
+      - name: Install CocoaPods dependencies
+        working-directory: ios
+        run: pod install --repo-update
+
+      - name: Build unsigned ARM64 Release .app (iphoneos)
+        run: |
+          set -euo pipefail
+          export NODE_BINARY="$(which node)"
+          WORKSPACE="$(find ios -maxdepth 1 -name '*.xcworkspace' | head -n 1)"
+          if [ -z "$WORKSPACE" ]; then
+            echo "ERROR: No .xcworkspace found in ios/"
+            ls -la ios
+            exit 1
+          fi
+          SCHEME="$(basename "$WORKSPACE" .xcworkspace)"
+          echo "Building workspace=$WORKSPACE scheme=$SCHEME"
+
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build
+
+      - name: Package unsigned .ipa and verify JS bundle
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Built .app not found in ios/build/Build/Products/Release-iphoneos"
+            find ios/build -maxdepth 4
+            exit 1
+          fi
+          echo "Found built app: $APP_PATH"
+          ls -la "$APP_PATH"
+          if [ ! -f "$APP_PATH/main.jsbundle" ]; then
+            echo "ERROR: main.jsbundle missing inside $APP_PATH"
+            exit 1
+          fi
+          rm -rf ipa_staging SaludAppble-preview-unsigned.ipa
+          mkdir -p ipa_staging/Payload
+          cp -R "$APP_PATH" ipa_staging/Payload/
+          (cd ipa_staging && zip -r -y "../SaludAppble-preview-unsigned.ipa" Payload)
+          ls -lh SaludAppble-preview-unsigned.ipa
+
+      - name: Encrypt IPA artifact before upload (public repo safeguard)
+        env:
+          IPA_ARTIFACT_PASSPHRASE: ${{ secrets.IPA_ARTIFACT_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -n "$IPA_ARTIFACT_PASSPHRASE" ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+              -in SaludAppble-preview-unsigned.ipa \
+              -out SaludAppble-preview-unsigned.ipa.enc \
+              -pass env:IPA_ARTIFACT_PASSPHRASE
+            rm -f SaludAppble-preview-unsigned.ipa
+            echo "ARTIFACT_FILE=SaludAppble-preview-unsigned.ipa.enc" >> "$GITHUB_ENV"
+          else
+            echo "ARTIFACT_FILE=SaludAppble-preview-unsigned.ipa" >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saludappble-ios-preview-ipa
+          path: ${{ env.ARTIFACT_FILE }}
+          retention-days: 1
